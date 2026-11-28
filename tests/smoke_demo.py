@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prove demo mode starts with no credentials and tools/list returns 3 tools.
+"""Prove demo mode starts with no credentials and lists search plus check_price_beat.
 
 Run from a checkout after installing the project (so the console script exists):
 
@@ -29,7 +29,8 @@ from mcp.client.stdio import stdio_client
 ROOT = Path(__file__).resolve().parents[1]
 SERVER_FILE = ROOT / "mcp_search_server.py"
 ENTRY_POINT = "particular-audience-ats-mcp"
-EXPECTED_TOOLS = {"search", "filtered_search", "sorted_search"}
+SEARCH_TOOLS = {"search", "filtered_search", "sorted_search"}
+DEMO_TOOLS = SEARCH_TOOLS | {"check_price_beat"}
 EXPECTED_RESOURCES = {
     "resource://search/docs",
     "resource://search/response-schema",
@@ -91,8 +92,10 @@ async def _session_checks(command: str, args: list[str], env: dict[str, str], cw
             await session.initialize()
             listed = await session.list_tools()
             names = {tool.name for tool in listed.tools}
-            if names != EXPECTED_TOOLS:
+            if names != DEMO_TOOLS:
                 raise AssertionError(f"tools/list returned {sorted(names)}")
+            if "issue_price_beat_coupon" in names:
+                raise AssertionError("coupon tool is registered in demo mode without PRICE_BEAT_ENABLE_COUPONS")
 
             resources = await session.list_resources()
             uris = {str(item.uri) for item in resources.resources}
@@ -137,6 +140,20 @@ async def _session_checks(command: str, args: list[str], env: dict[str, str], cw
                     raise AssertionError(f"{tool_name} did not return one canned demo hit: {results}")
                 if results[0].get("query") != query:
                     raise AssertionError(f"{tool_name} did not echo query {query!r}: {results[0]}")
+
+            beat = await session.call_tool(
+                "check_price_beat",
+                {"product_url": "https://demo.example/products/beat-sku"},
+            )
+            if beat.isError:
+                raise AssertionError(f"demo price beat failed: {_text(beat)}")
+            decision = json.loads(_text(beat))
+            if decision.get("decision") != "beat" or decision.get("simulation") is not True:
+                raise AssertionError(f"demo beat SKU was not a simulation beat: {decision}")
+            if "SIMULATION" not in (decision.get("notice") or ""):
+                raise AssertionError(f"demo beat was not labelled simulation: {decision}")
+            if decision.get("agent_redeems") is not False:
+                raise AssertionError(f"demo beat says the agent redeems the code: {decision}")
 
 
 async def demo_lists_tools(command: str, args: list[str]) -> None:
@@ -191,8 +208,10 @@ async def live_mode_does_not_return_demo(command: str, args: list[str]) -> None:
                 await session.initialize()
                 listed = await session.list_tools()
                 names = {tool.name for tool in listed.tools}
-                if names != EXPECTED_TOOLS:
+                if names != SEARCH_TOOLS:
                     raise AssertionError(f"live tools/list returned {sorted(names)}")
+                if "check_price_beat" in names or "issue_price_beat_coupon" in names:
+                    raise AssertionError(f"Price Beat tools registered without ENABLE_PRICE_BEAT: {sorted(names)}")
                 result = await session.call_tool("search", {"query": "shoes"})
                 if not result.isError:
                     body = _text(result)
@@ -351,7 +370,7 @@ def main() -> None:
         invalid_transport_exits(command, args)
         sse_demo_listens_and_bad_port_fails(command, args)
     docker_demo()
-    print("smoke ok: demo mode listed search, filtered_search, and sorted_search with no credentials")
+    print("smoke ok: demo mode listed the search tools and check_price_beat with no credentials")
 
 
 if __name__ == "__main__":

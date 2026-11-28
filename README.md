@@ -235,8 +235,43 @@ For a demo with no credentials, set `"ATS_MCP_DEMO": "1"` and omit the five live
 | `HOST` | SSE only | `0.0.0.0` | Bind address. |
 | `PORT` | SSE only | `3000` | Bind port. |
 | `MESSAGE_PATH` | SSE only | `/mcp/messages/` | Path for SSE POST messages. |
+| `ENABLE_PRICE_BEAT` | optional | off | Register `check_price_beat` when the Price Beat endpoint, retailer, and selected auth are set. |
+| `PRICE_BEAT_API_ENDPOINT` | live Price Beat | | Origin for `/price-beat` and `/b2b/coupon`. |
+| `PRICE_BEAT_RETAILER` | live Price Beat | | `retailer` / coupon `client` value. Not read from `CLIENT_SHORTCODE`. |
+| `PRICE_BEAT_AUTH` | optional | `none` | `none` (public query-string contract), `headers` (`x-client-id` and `x-client-secret`), or `bearer` (a token you supply). |
+| `PRICE_BEAT_CLIENT_ID` | `headers` auth | | Price Beat client id. Not `CLIENT_ID`. |
+| `PRICE_BEAT_CLIENT_SECRET` | `headers` auth | | Price Beat client secret. Not `CLIENT_SECRET`. |
+| `PRICE_BEAT_BEARER_TOKEN` | `bearer` auth | | Pre-issued token. This server does not mint one. |
+| `PRICE_BEAT_MODE` | optional | `standard` | `affirm_only` never returns a beat or match offer. |
+| `PRICE_BEAT_ENABLE_COUPONS` | optional | off | Register `issue_price_beat_coupon`. Financial write. Leave off. |
+| `PRICE_BEAT_DECISION_TTL_SECONDS` | optional | `900` | How long a beat decision can be used to assign a code. |
 
 A `.env` file in the working directory is loaded when present. See `env.sample`.
+
+## Price Beat
+
+Price Beat decides whether a product's feed price should be beaten, matched, affirmed, or held. The retailer stays merchant of record and applies any discount in its own checkout. This server does not change the shelf price and does not redeem a code.
+
+The public Price Beat call is `GET /price-beat?retailer=&url=` and returns `price`, `bestPrice`, and `discountedPrice`. The public coupon call is `GET /b2b/coupon?d=&client=&c=` and, on success, returns `code: 0` with the assigned code in `payload`. Those pages do not show auth headers. `PRICE_BEAT_AUTH=headers` sends `x-client-id` and `x-client-secret`, and `PRICE_BEAT_AUTH=bearer` sends a token you already have. An `api:pbg` token endpoint is not documented publicly, so this server does not mint one. Search credentials are never sent.
+
+### How a code reaches checkout
+
+1. Particular Audience provisions Price Beat codes into the retailer's promo engine, either through the retailer's coupon API or a bulk upload of pre-generated codes. Every code PA issues is one that engine already recognises.
+2. `check_price_beat` reads the Price Beat API and returns `beat`, `match`, `affirm`, or `hold`, plus `product_url`, `sku`, `retailer`, `offered_price`, `discount_amount`, `currency`, and `expires_at` when the response includes them.
+3. When `PRICE_BEAT_ENABLE_COUPONS=1`, `issue_price_beat_coupon` calls the PA coupon API and returns that provisioned code, bound to the fresh beat (URL, SKU, retailer, amount, expiry). It does not invent a code. The flag is off by default. Turning it on is a financial write and belongs in a trusted retailer-controlled context. It requires `customer_id` (the documented `c` parameter) and a beat decision for the same URL from this process that is still inside `PRICE_BEAT_DECISION_TTL_SECONDS`.
+4. The agent submits the code as `discounts.codes` on an [ACP](https://www.agenticcommerce.dev/docs/concepts/extensions) or [UCP](https://ucp.dev/2026-08-25/specification/shopping/extensions/discount/) checkout, or in the retailer's own checkout. The retailer redeems it. The agent does not.
+
+`PRICE_BEAT_MODE=affirm_only` never returns `beat` or `match`, so it also cannot assign a code. A failed check, a non-200 response, an HTTP 200 body that still carries an error status, an ineligible or unverified product, a feed price that differs from `current_price`, or an offered price of 0 is `hold`: no offer and no zero discount presented as success.
+
+There is no mark-as-used call.
+
+Demo mode (`ATS_MCP_DEMO=1`) registers `check_price_beat` with three simulated SKUs and does not call the network. The coupon tool stays unregistered unless the write flag is on, and even then demo mode does not assign a code.
+
+| URL | SKU | Decision |
+| --- | --- | --- |
+| `https://demo.example/products/beat-sku` | `DEMO-BEAT` | beat, feed 119.00, competitor 112.00, offer 111.90 AUD |
+| `https://demo.example/products/affirm-sku` | `DEMO-AFFIRM` | affirm, feed 26.00 already below competitor 29.99 |
+| `https://demo.example/products/hold-sku` | `DEMO-HOLD` | hold, unverified / ineligible |
 
 ### Glama
 

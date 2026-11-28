@@ -19,7 +19,7 @@ RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin mcp
 
 WORKDIR /app
 
-COPY pyproject.toml README.md LICENSE mcp_search_server.py ./
+COPY pyproject.toml README.md LICENSE mcp_search_server.py price_beat.py ./
 
 RUN pip install --no-cache-dir .
 

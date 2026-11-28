@@ -41,4 +41,4 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-py-modules = ["mcp_search_server"]
+py-modules = ["mcp_search_server", "price_beat"]
