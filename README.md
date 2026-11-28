@@ -242,36 +242,37 @@ For a demo with no credentials, set `"ATS_MCP_DEMO": "1"` and omit the five live
 | `PRICE_BEAT_CLIENT_ID` | `headers` auth | | Price Beat client id. Not `CLIENT_ID`. |
 | `PRICE_BEAT_CLIENT_SECRET` | `headers` auth | | Price Beat client secret. Not `CLIENT_SECRET`. |
 | `PRICE_BEAT_BEARER_TOKEN` | `bearer` auth | | Pre-issued token. This server does not mint one. |
-| `PRICE_BEAT_MODE` | optional | `standard` | `affirm_only` never returns a beat or match offer. |
-| `PRICE_BEAT_ENABLE_COUPONS` | optional | off | Register `issue_price_beat_coupon`. Financial write. Leave off. |
-| `PRICE_BEAT_DECISION_TTL_SECONDS` | optional | `900` | How long a beat decision can be used to assign a code. |
+| `PRICE_BEAT_MODE` | optional | `standard` | `affirm_only` suppresses every discount, including a self-discount. |
+| `PRICE_BEAT_ENABLE_COUPONS` | optional | off | Register `issue_price_beat_coupon`. Financial write. Live use also needs `headers` or `bearer` auth. |
 
 A `.env` file in the working directory is loaded when present. See `env.sample`.
 
 ## Price Beat
 
-Price Beat decides whether a product's feed price should be beaten, matched, affirmed, or held. The retailer stays merchant of record and applies any discount in its own checkout. This server does not change the shelf price and does not redeem a code.
+This server is a thin adapter. DiscoveryOS approves the offer, including which competitors count, self-discounts, and SKU or basket caps. `check_price_beat` relays that result. It does not decide beat, match, or affirm from the prices, and it does not apply those caps itself.
 
-The public Price Beat call is `GET /price-beat?retailer=&url=` and returns `price`, `bestPrice`, and `discountedPrice`. The public coupon call is `GET /b2b/coupon?d=&client=&c=` and, on success, returns `code: 0` with the assigned code in `payload`. Those pages do not show auth headers. `PRICE_BEAT_AUTH=headers` sends `x-client-id` and `x-client-secret`, and `PRICE_BEAT_AUTH=bearer` sends a token you already have. An `api:pbg` token endpoint is not documented publicly, so this server does not mint one. Search credentials are never sent.
+The public Price Beat call is `GET /price-beat?retailer=&url=`. The published sample is `{"price": 1795, "bestPrice": 1616, "discountedPrice": 1615}` with no currency field. `price` is the list price and `discountedPrice` is the offer price. `bestPrice` is competitor metadata only. A lower offer stays available when it does not beat or match `bestPrice`. An explicit no-offer, including a non-200 response, an HTTP 200 error body, a negative amount, or a list price that does not match `current_price`, produces no coupon.
+
+The public coupon call is `GET /b2b/coupon?d=&client=&c=`. The published success sample is `{"code": 0, "payload": "COUPON_CODE", "type": 1}`. `payload` is the code. `code` is the status. Those pages do not show auth headers. `PRICE_BEAT_AUTH=headers` sends `x-client-id` and `x-client-secret`, and `PRICE_BEAT_AUTH=bearer` sends a token you already have. This server does not mint an `api:pbg` JWT. Search credentials are never sent. Live coupon retrieval stays off unless `PRICE_BEAT_ENABLE_COUPONS=1` and auth is `headers` or `bearer`.
 
 ### How a code reaches checkout
 
-1. Particular Audience provisions Price Beat codes into the retailer's promo engine, either through the retailer's coupon API or a bulk upload of pre-generated codes. Every code PA issues is one that engine already recognises.
-2. `check_price_beat` reads the Price Beat API and returns `beat`, `match`, `affirm`, or `hold`, plus `product_url`, `sku`, `retailer`, `offered_price`, `discount_amount`, `currency`, and `expires_at` when the response includes them.
-3. When `PRICE_BEAT_ENABLE_COUPONS=1`, `issue_price_beat_coupon` calls the PA coupon API and returns that provisioned code, bound to the fresh beat (URL, SKU, retailer, amount, expiry). It does not invent a code. The flag is off by default. Turning it on is a financial write and belongs in a trusted retailer-controlled context. It requires `customer_id` (the documented `c` parameter) and a beat decision for the same URL from this process that is still inside `PRICE_BEAT_DECISION_TTL_SECONDS`.
-4. The agent submits the code as `discounts.codes` on an [ACP](https://www.agenticcommerce.dev/docs/concepts/extensions) or [UCP](https://ucp.dev/2026-08-25/specification/shopping/extensions/discount/) checkout, or in the retailer's own checkout. The retailer redeems it. The agent does not.
+1. Particular Audience provisions Price Beat codes into the retailer's promo engine, through the retailer's coupon API or a bulk upload of pre-generated codes. The retailer already recognises those codes. This MCP server does not upload the batch and does not create the promo rule.
+2. `check_price_beat` returns `offer_state` `approved` or `no_offer`, with list price, offer price, discount, currency when the response includes it, scope `product_url`, backend SKU when the response includes it, and expiry when the response includes a timestamp.
+3. `issue_price_beat_coupon` calls the existing coupon service and returns that preloaded code for the approved offer. It does not invent a code. A no-offer result retrieves nothing. A capped discount that does not beat a competitor still can. `customer_id` is sent as `c`. The discount from the approved offer is sent as `d`, in the same unconfirmed units as the price-beat numbers. The published sample's difference is `1795 - 1615 = 180`.
+4. The agent submits the code as `discounts.codes` on an [ACP](https://www.agenticcommerce.dev/docs/concepts/extensions) or [UCP](https://ucp.dev/2026-08-25/specification/shopping/extensions/discount/) checkout, or in the retailer's own checkout. That submission is not the applied discount. The retailer applies it and confirms the result in `discounts.applied` or its promo engine. The agent does not redeem the code.
 
-`PRICE_BEAT_MODE=affirm_only` never returns `beat` or `match`, so it also cannot assign a code. A failed check, a non-200 response, an HTTP 200 body that still carries an error status, an ineligible or unverified product, a feed price that differs from `current_price`, or an offered price of 0 is `hold`: no offer and no zero discount presented as success.
+`PRICE_BEAT_MODE=affirm_only` suppresses every discount the API returns, including a self-discount, and retrieves no code. There is no mark-as-used call. Repeat coupon calls are sent to the coupon service again. Whether that service returns the same assignment is not confirmed, so this server does not add its own retry or idempotency cache.
 
-There is no mark-as-used call.
+Co-funding is out of scope here. Contributions are calculated later from confirmed redemptions at the agreed percentage. Issuing or submitting a code does not settle a contribution.
 
-Demo mode (`ATS_MCP_DEMO=1`) registers `check_price_beat` with three simulated SKUs and does not call the network. The coupon tool stays unregistered unless the write flag is on, and even then demo mode does not assign a code.
+Demo mode (`ATS_MCP_DEMO=1`) registers `check_price_beat` with three simulated products and does not call the network. The amounts below are synthetic. The coupon tool stays off, and demo mode does not return a code.
 
-| URL | SKU | Decision |
+| URL | Backend SKU | Simulated result |
 | --- | --- | --- |
-| `https://demo.example/products/beat-sku` | `DEMO-BEAT` | beat, feed 119.00, competitor 112.00, offer 111.90 AUD |
-| `https://demo.example/products/affirm-sku` | `DEMO-AFFIRM` | affirm, feed 26.00 already below competitor 29.99 |
-| `https://demo.example/products/hold-sku` | `DEMO-HOLD` | hold, unverified / ineligible |
+| `https://demo.example/products/beat-sku` | `DEMO-BEAT` | Approved. List 119.00, competitor 112.00, offer 111.90 AUD. |
+| `https://demo.example/products/capped-sku` | `DEMO-CAPPED` | Approved cap that does not beat the competitor. List 100, competitor 80, offer 90 AUD. |
+| `https://demo.example/products/no-offer-sku` | `DEMO-NO-OFFER` | Explicit no-offer. No coupon. |
 
 ### Glama
 

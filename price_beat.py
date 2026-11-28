@@ -1,19 +1,19 @@
-"""Price Beat check and coupon assignment for the ATS MCP server.
+"""Thin adapter from the ATS MCP server to DiscoveryOS Price Beat and PA's coupon service.
 
-Public contract:
-- GET {origin}/price-beat?retailer=&url=
+DiscoveryOS approves the offer. This module does not decide beat, match, or affirm,
+and it does not apply SKU limits, basket caps, or competitor policy. It relays
+list price, approved offer price, currency, scope, and validity, then asks the
+existing coupon service for the preloaded code that corresponds to that offer.
+
+Public samples, which do not state currency or units:
+- GET {origin}/price-beat?retailer=&url= -> {"price", "bestPrice", "discountedPrice"}
   https://docs.particularaudience.com/Price%20Beat/API/price-beat
-- GET {origin}/b2b/coupon?d=&client=&c=
+- GET {origin}/b2b/coupon?d=&client=&c= -> {"code": 0, "payload": "<code>", "type": 1}
   https://docs.particularaudience.com/Price%20Beat/API/coupon
 
-The public samples show no auth headers. Header credentials and a bearer
-token are optional modes for the unconfirmed x-client-id / x-client-secret
-and api:pbg JWT shapes. This module never reads ATS search credentials.
-
-Particular Audience provisions coupon codes into the retailer's promo engine
-(the retailer's coupon API, or a batch of pre-generated codes). The coupon
-tool assigns one of those codes by calling the PA coupon API. It does not
-invent a code, and it does not redeem one.
+A returned code is submitted, not applied. Only the retailer checkout, including
+ACP or UCP discounts.applied, confirms the discount. Co-funding is retrospective
+and is not calculated here. Search credentials are never sent.
 """
 
 from __future__ import annotations
@@ -22,7 +22,6 @@ import json
 import logging
 import os
 import threading
-import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -35,15 +34,15 @@ from pydantic import BaseModel, Field
 logger = logging.getLogger("mcp_search_server.price_beat")
 
 DEMO_BEAT_URL = "https://demo.example/products/beat-sku"
-DEMO_AFFIRM_URL = "https://demo.example/products/affirm-sku"
-DEMO_HOLD_URL = "https://demo.example/products/hold-sku"
+DEMO_CAPPED_URL = "https://demo.example/products/capped-sku"
+DEMO_NO_OFFER_URL = "https://demo.example/products/no-offer-sku"
 SIMULATION_NOTICE = (
     "SIMULATION: canned Price Beat result. No Particular Audience API was called."
 )
-SUBMISSION_NOTE = (
-    "The retailer is merchant of record. Submit an assigned code as discounts.codes "
-    "on an ACP or UCP checkout, or in the retailer's own checkout. The retailer promo "
-    "engine redeems the code. Do not redeem it in the agent."
+NOT_APPLIED_NOTE = (
+    "A returned code is submitted, not applied. Only the retailer checkout "
+    "confirms the discount, including ACP or UCP discounts.applied. "
+    "The agent must not redeem the code. The retailer is merchant of record."
 )
 _TRUTHY = {"1", "true", "yes", "on"}
 _ERROR_WORDS = {
@@ -60,10 +59,11 @@ _ERROR_WORDS = {
     "rejected",
 }
 _SUBMIT_VIA = ["acp.discounts.codes", "ucp.discounts.codes", "retailer_checkout"]
+_UNCONFIRMED_UNITS = "unconfirmed_api_units"
 
 
 class CheckoutBinding(BaseModel):
-    """Identity and amount a later discounts.codes submission needs."""
+    """Offer identity carried with a submitted code. Not proof the discount was applied."""
 
     product_url: str
     sku: Optional[str] = None
@@ -71,40 +71,50 @@ class CheckoutBinding(BaseModel):
     amount: Optional[str] = None
     currency: Optional[str] = None
     expires_at: Optional[str] = None
+    scope: Optional[str] = None
 
 
 class PriceBeatCheck(BaseModel):
-    decision: str
+    """Relay of DiscoveryOS's approved offer, or an explicit no-offer result."""
+
+    offer_state: str
     product_url: str
     sku: Optional[str] = None
+    requested_sku: Optional[str] = None
     retailer: str
-    retailer_price: Optional[str] = None
-    competitor_best_price: Optional[str] = None
-    offered_price: Optional[str] = None
+    list_price: Optional[str] = None
+    offer_price: Optional[str] = None
     discount_amount: Optional[str] = None
+    amount_units: Optional[str] = None
     currency: Optional[str] = None
+    competitor_best_price: Optional[str] = None
+    scope: Optional[str] = None
     expires_at: Optional[str] = None
+    coupon_eligible: bool = False
     rationale: str
     checked_at: str
     simulation: bool = False
     notice: Optional[str] = None
-    code_eligible: bool = False
+    submission_state: str = "not_submitted"
+    application_state: str = "not_applied"
     agent_redeems: bool = False
     merchant_of_record: str = "retailer"
-    submit_via: list[str] = Field(default_factory=list)
-    submission_note: str = ""
+    submission_note: str = NOT_APPLIED_NOTE
 
 
 class PriceBeatCoupon(BaseModel):
-    """A code PA already provisioned in the retailer promo engine, or a refusal."""
+    """A preloaded code from the PA coupon service, or a refusal. Never an invented code."""
 
     issued: bool
     code: Optional[str] = None
     amount: Optional[str] = None
+    amount_units: Optional[str] = None
     currency: Optional[str] = None
     expires_at: Optional[str] = None
     binding: CheckoutBinding
-    beat_checked_at: Optional[str] = None
+    offer_state: str = "no_offer"
+    submission_state: str = "not_submitted"
+    application_state: str = "not_applied"
     simulation: bool = False
     rationale: str
     submit_via: list[str] = Field(default_factory=lambda: list(_SUBMIT_VIA))
@@ -121,7 +131,7 @@ class PriceBeatAuth(Protocol):
 
 @dataclass(frozen=True)
 class NoAuth:
-    """Public docs: retailer and url (or client, d, c) travel in the query string."""
+    """Public docs show the query string only. No credential headers."""
 
     def headers(self) -> dict[str, str]:
         return {}
@@ -161,7 +171,6 @@ class PriceBeatSettings:
     bearer_token: Optional[str]
     mode: str
     coupons: bool
-    ttl_seconds: Optional[float]
     auth: PriceBeatAuth
 
     def live_block_reason(self) -> Optional[str]:
@@ -180,8 +189,6 @@ class PriceBeatSettings:
             return f"PRICE_BEAT_AUTH={self.auth_mode!r} is not none, headers, or bearer"
         if self.mode not in {"standard", "affirm_only"}:
             return f"PRICE_BEAT_MODE={self.mode!r} is not standard or affirm_only"
-        if self.ttl_seconds is None or self.ttl_seconds <= 0:
-            return "PRICE_BEAT_DECISION_TTL_SECONDS must be a positive number"
         if missing:
             return "missing " + ", ".join(missing)
         return None
@@ -190,6 +197,15 @@ class PriceBeatSettings:
         if self.demo:
             return True
         return self.live_block_reason() is None
+
+    def coupons_enabled(self) -> bool:
+        """Coupon retrieval is off by default and, live, requires an authenticated context."""
+
+        if not self.coupons or not self.check_enabled():
+            return False
+        if self.demo:
+            return True
+        return self.auth_mode in {"headers", "bearer"} and self.live_block_reason() is None
 
 
 def _truthy(value: Optional[str]) -> bool:
@@ -204,7 +220,7 @@ def _clean(value: Optional[str]) -> Optional[str]:
 
 
 def load_settings(env: Optional[Mapping[str, str]] = None) -> PriceBeatSettings:
-    """Read Price Beat settings from env. Search credentials are ignored."""
+    """Read Price Beat settings. ATS search credentials are ignored."""
 
     source: Mapping[str, str] = env if env is not None else os.environ
 
@@ -222,12 +238,6 @@ def load_settings(env: Optional[Mapping[str, str]] = None) -> PriceBeatSettings:
     else:
         auth = NoAuth()
 
-    ttl_raw = get("PRICE_BEAT_DECISION_TTL_SECONDS") or "900"
-    try:
-        ttl: Optional[float] = float(ttl_raw)
-    except ValueError:
-        ttl = None
-
     return PriceBeatSettings(
         demo=_truthy(source.get("ATS_MCP_DEMO")),
         enabled=_truthy(source.get("ENABLE_PRICE_BEAT")),
@@ -239,24 +249,28 @@ def load_settings(env: Optional[Mapping[str, str]] = None) -> PriceBeatSettings:
         bearer_token=bearer,
         mode=(get("PRICE_BEAT_MODE") or "standard").lower(),
         coupons=_truthy(source.get("PRICE_BEAT_ENABLE_COUPONS")),
-        ttl_seconds=ttl,
         auth=auth,
     )
 
 
-def to_decimal(value: Any) -> Optional[Decimal]:
-    if value is None or isinstance(value, bool):
-        return None
-    if isinstance(value, Decimal):
-        number = value
-    else:
-        try:
-            number = Decimal(str(value).strip())
-        except (InvalidOperation, ValueError, AttributeError):
-            return None
+def parse_amount(value: Any) -> tuple[Optional[Decimal], Optional[str]]:
+    """Return (amount, error). Missing input is (None, None). Negatives are errors."""
+
+    if value is None:
+        return None, None
+    if isinstance(value, bool):
+        return None, "not a number"
+    if isinstance(value, str) and not value.strip():
+        return None, "empty"
+    try:
+        number = value if isinstance(value, Decimal) else Decimal(str(value).strip())
+    except (InvalidOperation, ValueError, AttributeError):
+        return None, "not a number"
     if not number.is_finite():
-        return None
-    return number
+        return None, "not finite"
+    if number < 0:
+        return None, "negative"
+    return number, None
 
 
 def format_amount(value: Decimal) -> str:
@@ -269,8 +283,6 @@ def format_amount(value: Decimal) -> str:
 
 
 def api_origin(endpoint: str) -> str:
-    """Base URL with a trailing /price-beat or /b2b/coupon removed."""
-
     parts = urlsplit(endpoint.strip())
     path = parts.path.rstrip("/")
     for suffix in ("/price-beat", "/b2b/coupon"):
@@ -280,7 +292,9 @@ def api_origin(endpoint: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, path.rstrip("/"), "", ""))
 
 
-def build_price_beat_request(settings: PriceBeatSettings, product_url: str) -> tuple[str, dict[str, str], dict[str, str]]:
+def build_price_beat_request(
+    settings: PriceBeatSettings, product_url: str
+) -> tuple[str, dict[str, str], dict[str, str]]:
     origin = api_origin(settings.endpoint or "")
     headers = {"Accept": "application/json"}
     headers.update(settings.auth.headers())
@@ -312,9 +326,7 @@ def _first_text(body: Mapping[str, Any], names: tuple[str, ...]) -> Optional[str
     return None
 
 
-def _parse_time(value: Optional[str]) -> Optional[datetime]:
-    if not value:
-        return None
+def _parse_time(value: str) -> Optional[datetime]:
     text = value.strip()
     if text.endswith("Z"):
         text = text[:-1] + "+00:00"
@@ -335,10 +347,19 @@ def _checked_at(now: Optional[datetime] = None) -> str:
 
 
 def _hard_error(body: Mapping[str, Any]) -> Optional[str]:
-    """HTTP-200 bodies that are still failures. Prices in these bodies are not offers."""
+    """Signals on an HTTP 200 body that this is not an approved offer.
+
+    The public price-beat sample has none of these fields. They are treated as
+    an explicit no-offer so a failed body cannot become a coupon. Confirm the
+    real shapes with the backend owner.
+    """
 
     if body.get("success") is False or body.get("ok") is False:
         return "response success flag is false"
+    if body.get("eligible") is False or body.get("ineligible") is True:
+        return "response says the product is not eligible"
+    if body.get("verified") is False:
+        return "response says the comparison is not verified"
     status = body.get("status")
     if status is False:
         return "response status is false"
@@ -357,14 +378,6 @@ def _hard_error(body: Mapping[str, Any]) -> Optional[str]:
     return None
 
 
-def _policy_hold(body: Mapping[str, Any]) -> Optional[str]:
-    if body.get("eligible") is False or body.get("ineligible") is True:
-        return "product is not eligible"
-    if body.get("verified") is False:
-        return "competitor price is not verified"
-    return None
-
-
 def _price_source(body: Mapping[str, Any]) -> Mapping[str, Any]:
     if any(key in body for key in ("price", "bestPrice", "discountedPrice")):
         return body
@@ -374,44 +387,21 @@ def _price_source(body: Mapping[str, Any]) -> Mapping[str, Any]:
     return body
 
 
-def _classify(price: Optional[Decimal], best: Optional[Decimal], offered: Optional[Decimal]) -> tuple[str, str]:
-    if price is None or best is None or offered is None:
-        return "hold", "price, bestPrice, or discountedPrice is missing"
-    if offered == 0 and price > 0:
-        return "hold", "refusing an offered price of 0"
-    if offered > price:
-        return "hold", "offered price is above the feed price"
-    if best < price and offered < best:
-        return "beat", "offered price is below the cheapest competitor and the feed price"
-    if best < price and offered == best:
-        return "match", "offered price matches the cheapest competitor"
-    if best < price and offered == price:
-        return "hold", "a cheaper competitor was found and no discount was offered"
-    if best < price and best < offered < price:
-        return "hold", "offered price does not meet the competitor price"
-    if best >= price and offered == price:
-        return "affirm", "feed price is already at or below the cheapest competitor"
-    if best >= price and offered < price and offered < best:
-        return "beat", "offered price is below both the feed price and the competitor price"
-    return "hold", "price relationship is not a beat, match, or affirmation"
+def _backend_sku(source: Mapping[str, Any], body: Mapping[str, Any]) -> Optional[str]:
+    return _first_text(source, ("sku", "productSku", "refId")) or _first_text(
+        body, ("sku", "productSku", "refId")
+    )
 
 
-def _discount_for(decision: str, price: Optional[Decimal], offered: Optional[Decimal]) -> Optional[Decimal]:
-    if decision == "affirm" and price is not None and offered == price:
-        return Decimal(0)
-    if decision in {"beat", "match"} and price is not None and offered is not None and offered < price:
-        return price - offered
-    return None
-
-
-def _apply_mode(decision: str, rationale: str, mode: str) -> tuple[str, str, bool]:
-    if mode == "affirm_only" and decision in {"beat", "match"}:
-        return (
-            "hold",
-            "PRICE_BEAT_MODE=affirm_only suppressed a beat/match offer. " + rationale,
-            True,
-        )
-    return decision, rationale, False
+def _expiry(source: Mapping[str, Any], body: Mapping[str, Any]) -> tuple[Optional[str], Optional[str]]:
+    raw = _first_text(source, ("expiresAt", "expires_at", "expiry", "validUntil", "valid_until")) or _first_text(
+        body, ("expiresAt", "expires_at", "expiry", "validUntil", "valid_until")
+    )
+    if raw is None:
+        return None, None
+    if _parse_time(raw) is None:
+        return None, f"expiry value {raw!r} is not a timestamp"
+    return raw, None
 
 
 def interpret_price_beat(
@@ -426,136 +416,196 @@ def interpret_price_beat(
     now: Optional[datetime] = None,
     transport_error: Optional[str] = None,
 ) -> PriceBeatCheck:
-    """Map a Price Beat HTTP result. Failures are hold, never affirm, and never a zero discount."""
+    """Relay an approved offer, or an explicit no-offer. Do not classify beat/match/affirm."""
 
     checked = _checked_at(now)
     url = product_url.strip()
+    requested = sku.strip() if isinstance(sku, str) and sku.strip() else None
 
-    def hold(rationale: str, *, feed: Optional[Decimal] = None, competitor: Optional[Decimal] = None, currency: Optional[str] = None, expires_at: Optional[str] = None, sku_out: Optional[str] = None) -> PriceBeatCheck:
+    def no_offer(
+        rationale: str,
+        *,
+        list_price: Optional[Decimal] = None,
+        offer_price: Optional[Decimal] = None,
+        competitor: Optional[Decimal] = None,
+        currency: Optional[str] = None,
+        expires_at: Optional[str] = None,
+        backend_sku: Optional[str] = None,
+    ) -> PriceBeatCheck:
         return PriceBeatCheck(
-            decision="hold",
+            offer_state="no_offer",
             product_url=url,
-            sku=sku_out if sku_out is not None else sku,
+            sku=backend_sku,
+            requested_sku=requested,
             retailer=retailer,
-            retailer_price=format_amount(feed) if feed is not None else None,
-            competitor_best_price=format_amount(competitor) if competitor is not None else None,
-            offered_price=None,
+            list_price=format_amount(list_price) if list_price is not None else None,
+            offer_price=format_amount(offer_price) if offer_price is not None else None,
             discount_amount=None,
+            amount_units=None,
             currency=currency,
+            competitor_best_price=format_amount(competitor) if competitor is not None else None,
+            scope=None,
             expires_at=expires_at,
+            coupon_eligible=False,
             rationale=rationale,
             checked_at=checked,
-            code_eligible=False,
-            submit_via=[],
-            submission_note="No Price Beat code should be requested for this decision.",
+            submission_state="not_submitted",
+            application_state="not_applied",
         )
 
     if transport_error:
-        return hold(f"Price Beat request failed: {transport_error}")
+        return no_offer(f"Price Beat request failed: {transport_error}")
     if http_status != 200:
-        return hold(f"Price Beat HTTP {http_status}")
+        return no_offer(f"Price Beat HTTP {http_status}")
     if not isinstance(body, dict):
-        return hold("Price Beat response was not a JSON object")
+        return no_offer("Price Beat response was not a JSON object")
 
     reason = _hard_error(body)
     if reason:
-        return hold(f"Price Beat response is an error: {reason}")
+        return no_offer(f"Price Beat returned no offer: {reason}")
 
     source = _price_source(body)
     if source is not body:
         nested = _hard_error(source)
         if nested:
-            return hold(f"Price Beat response is an error: {nested}")
+            return no_offer(f"Price Beat returned no offer: {nested}")
 
-    price = to_decimal(source.get("price"))
-    best = to_decimal(source.get("bestPrice"))
-    offered = to_decimal(source.get("discountedPrice"))
+    list_price, list_err = parse_amount(source.get("price"))
+    if "bestPrice" in source:
+        competitor, competitor_err = parse_amount(source.get("bestPrice"))
+    else:
+        competitor, competitor_err = None, None
+    if "discountedPrice" in source:
+        offer_price, offer_err = parse_amount(source.get("discountedPrice"))
+    else:
+        offer_price, offer_err = None, None
+
     currency = _first_text(source, ("currency", "currencyCode", "currency_code")) or _first_text(
         body, ("currency", "currencyCode", "currency_code")
     )
-    expires_at = _first_text(source, ("expiresAt", "expires_at", "expiry", "validUntil", "valid_until")) or _first_text(
-        body, ("expiresAt", "expires_at", "expiry", "validUntil", "valid_until")
-    )
-    api_sku = _first_text(source, ("sku", "productSku", "refId")) or _first_text(body, ("sku", "productSku", "refId"))
-    sku_out = sku or api_sku
+    expires_at, expiry_err = _expiry(source, body)
+    backend_sku = _backend_sku(source, body)
 
-    policy = _policy_hold(body) or (None if source is body else _policy_hold(source))
-    if policy:
-        return hold(
-            f"Price Beat is disengaged: {policy}.",
-            feed=price,
-            competitor=best,
+    if list_err or competitor_err or offer_err:
+        detail = list_err or competitor_err or offer_err
+        return no_offer(f"Price Beat amount is invalid ({detail}). No coupon can be assigned.")
+    if expiry_err:
+        return no_offer(expiry_err + ". No coupon can be assigned.")
+    if requested and backend_sku and requested != backend_sku:
+        return no_offer(
+            f"Caller sku {requested!r} conflicts with backend sku {backend_sku!r}. The caller sku is not used.",
+            list_price=list_price,
+            competitor=competitor,
             currency=currency,
             expires_at=expires_at,
-            sku_out=sku_out,
+            backend_sku=backend_sku,
         )
-
     if current_price is not None:
-        parsed_current = to_decimal(current_price)
-        if price is None or parsed_current is None or parsed_current != price:
-            return hold(
-                "Feed price does not match current_price, so Price Beat is disengaged.",
-                feed=price,
-                competitor=best,
+        parsed_current, current_err = parse_amount(current_price)
+        if current_err or list_price is None or parsed_current != list_price:
+            return no_offer(
+                "Displayed current_price does not match the feed list price, so Price Beat is disengaged.",
+                list_price=list_price,
+                competitor=competitor,
                 currency=currency,
                 expires_at=expires_at,
-                sku_out=sku_out,
+                backend_sku=backend_sku,
             )
-
-    decision, rationale = _classify(price, best, offered)
-    decision, rationale, suppressed = _apply_mode(decision, rationale, mode)
-    if suppressed or decision == "hold":
-        return hold(
-            rationale,
-            feed=price,
-            competitor=best,
+    if list_price is None or offer_price is None:
+        return no_offer(
+            "Price Beat response has no list price or no approved offer price.",
+            list_price=list_price,
+            competitor=competitor,
             currency=currency,
             expires_at=expires_at,
-            sku_out=sku_out,
+            backend_sku=backend_sku,
+        )
+    if offer_price > list_price:
+        return no_offer(
+            "Offer price is above the list price. That amount is not an approved discount.",
+            list_price=list_price,
+            competitor=competitor,
+            currency=currency,
+            expires_at=expires_at,
+            backend_sku=backend_sku,
+        )
+    if offer_price == 0 and list_price > 0:
+        return no_offer(
+            "Offer price is 0. The public contract does not say whether 0 is a free offer or an empty offer, so no coupon is assigned.",
+            list_price=list_price,
+            competitor=competitor,
+            currency=currency,
+            expires_at=expires_at,
+            backend_sku=backend_sku,
+        )
+    if offer_price == list_price:
+        return no_offer(
+            "Offer price equals the list price, so there is no discount to assign.",
+            list_price=list_price,
+            offer_price=offer_price,
+            competitor=competitor,
+            currency=currency,
+            expires_at=expires_at,
+            backend_sku=backend_sku,
         )
 
-    discount = _discount_for(decision, price, offered)
-    code_eligible = decision == "beat" and discount is not None and discount > 0
+    discount = list_price - offer_price
+    if mode == "affirm_only":
+        return no_offer(
+            "PRICE_BEAT_MODE=affirm_only suppressed this discount, including a self-discount or a capped offer. No coupon is assigned.",
+            list_price=list_price,
+            competitor=competitor,
+            currency=currency,
+            expires_at=expires_at,
+            backend_sku=backend_sku,
+        )
+
     return PriceBeatCheck(
-        decision=decision,
+        offer_state="approved",
         product_url=url,
-        sku=sku_out,
+        sku=backend_sku,
+        requested_sku=requested,
         retailer=retailer,
-        retailer_price=format_amount(price) if price is not None else None,
-        competitor_best_price=format_amount(best) if best is not None else None,
-        offered_price=format_amount(offered) if offered is not None else None,
-        discount_amount=format_amount(discount) if discount is not None else None,
+        list_price=format_amount(list_price),
+        offer_price=format_amount(offer_price),
+        discount_amount=format_amount(discount),
+        amount_units=_UNCONFIRMED_UNITS,
         currency=currency,
+        competitor_best_price=format_amount(competitor) if competitor is not None else None,
+        scope="product_url",
         expires_at=expires_at,
-        rationale=rationale,
+        coupon_eligible=True,
+        rationale=(
+            "DiscoveryOS returned an offer price below the list price. "
+            "Competitor price is metadata only and does not decide whether the offer is valid. "
+            "Basket caps and competitor selection stay in DiscoveryOS."
+        ),
         checked_at=checked,
-        code_eligible=code_eligible,
-        submit_via=list(_SUBMIT_VIA) if code_eligible else [],
-        submission_note=SUBMISSION_NOTE if code_eligible else "No Price Beat code should be requested for this decision.",
+        submission_note=NOT_APPLIED_NOTE,
     )
 
 
-_DEMO_CATALOG = {
+# Synthetic demo catalogue. Amounts are labelled simulation and are not the public sample.
+_DEMO_CATALOG: dict[str, dict[str, Any]] = {
     DEMO_BEAT_URL: {
         "sku": "DEMO-BEAT",
-        "price": Decimal("119.00"),
-        "best": Decimal("112.00"),
-        "offered": Decimal("111.90"),
+        "price": "119.00",
+        "bestPrice": "112.00",
+        "discountedPrice": "111.90",
         "currency": "AUD",
     },
-    DEMO_AFFIRM_URL: {
-        "sku": "DEMO-AFFIRM",
-        "price": Decimal("26.00"),
-        "best": Decimal("29.99"),
-        "offered": Decimal("26.00"),
+    DEMO_CAPPED_URL: {
+        "sku": "DEMO-CAPPED",
+        "price": "100.00",
+        "bestPrice": "80.00",
+        "discountedPrice": "90.00",
         "currency": "AUD",
     },
-    DEMO_HOLD_URL: {
-        "sku": "DEMO-HOLD",
-        "price": Decimal("89.00"),
-        "best": None,
-        "offered": None,
+    DEMO_NO_OFFER_URL: {
+        "sku": "DEMO-NO-OFFER",
+        "price": "89.00",
         "currency": "AUD",
+        "verified": False,
     },
 }
 
@@ -566,53 +616,37 @@ def demo_price_beat(
     sku: Optional[str] = None,
     *,
     now: Optional[datetime] = None,
+    mode: str = "standard",
 ) -> PriceBeatCheck:
-    """Three canned decisions. Does not call the network."""
+    """Three canned results. Does not call the network and does not assign a code."""
 
     url = product_url.strip()
     item = _DEMO_CATALOG.get(url)
     if item is None:
         result = interpret_price_beat(
             http_status=200,
-            body={"status": "unverified"},
+            body={"status": "no_offer"},
             product_url=url,
             retailer="demo",
-            current_price=None,
             sku=sku,
+            mode=mode,
             now=now,
         )
-        result.simulation = True
-        result.notice = SIMULATION_NOTICE
-        result.code_eligible = False
-        result.rationale = SIMULATION_NOTICE + " This URL is not one of the three demo SKUs."
-        return result
-
-    body: dict[str, Any] = {
-        "price": format_amount(item["price"]),
-        "currency": item["currency"],
-        "sku": item["sku"],
-    }
-    if item["best"] is None or item["offered"] is None:
-        body["verified"] = False
     else:
-        body["bestPrice"] = format_amount(item["best"])
-        body["discountedPrice"] = format_amount(item["offered"])
-    result = interpret_price_beat(
-        http_status=200,
-        body=body,
-        product_url=url,
-        retailer="demo",
-        current_price=current_price,
-        sku=sku or item["sku"],
-        now=now,
-    )
+        result = interpret_price_beat(
+            http_status=200,
+            body=item,
+            product_url=url,
+            retailer="demo",
+            current_price=current_price,
+            sku=sku,
+            mode=mode,
+            now=now,
+        )
     result.simulation = True
     result.notice = SIMULATION_NOTICE
-    result.code_eligible = False
     if not result.rationale.startswith("SIMULATION"):
         result.rationale = SIMULATION_NOTICE + " " + result.rationale
-    if result.decision == "beat":
-        result.submission_note = SIMULATION_NOTICE + " No coupon is assigned in demo mode. " + SUBMISSION_NOTE
     return result
 
 
@@ -696,74 +730,65 @@ def live_price_beat(
     )
 
 
-@dataclass
-class _Stored:
-    result: PriceBeatCheck
-    stored_at: float
+class OfferRelay:
+    """Last approved offer per URL in this process. Not a coupon idempotency cache.
 
-
-class DecisionStore:
-    """In-process beat decisions. A later hold or non-beat clears eligibility."""
+    A later no-offer clears it. Repeat coupon calls are not collapsed here: whether
+    the coupon service returns the same code for the same request is unconfirmed.
+    """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._items: dict[str, _Stored] = {}
+        self._items: dict[str, PriceBeatCheck] = {}
 
-    def remember(self, result: PriceBeatCheck, *, now: Optional[float] = None) -> None:
+    def remember(self, result: PriceBeatCheck) -> None:
         key = result.product_url.strip()
         with self._lock:
-            if result.decision == "beat" and result.code_eligible and not result.simulation:
-                self._items[key] = _Stored(result, time.time() if now is None else now)
+            if result.offer_state == "approved" and result.coupon_eligible and not result.simulation:
+                self._items[key] = result
             else:
                 self._items.pop(key, None)
 
-    def fresh_beat(self, product_url: str, *, now: float, ttl: float) -> Optional[PriceBeatCheck]:
-        key = product_url.strip()
+    def approved(self, product_url: str) -> Optional[PriceBeatCheck]:
         with self._lock:
-            stored = self._items.get(key)
-        if stored is None:
-            return None
-        if now - stored.stored_at > ttl:
-            return None
-        result = stored.result
-        if result.decision != "beat" or not result.code_eligible:
-            return None
-        expires = _parse_time(result.expires_at)
-        if expires is not None and expires.timestamp() <= now:
-            return None
-        return result
+            return self._items.get(product_url.strip())
 
 
-def _coupon_refusal(url: str, retailer: str, rationale: str, *, sku: Optional[str] = None, simulation: bool = False) -> PriceBeatCoupon:
+def _coupon_refusal(
+    url: str,
+    retailer: str,
+    rationale: str,
+    *,
+    sku: Optional[str] = None,
+    simulation: bool = False,
+) -> PriceBeatCoupon:
     return PriceBeatCoupon(
         issued=False,
         code=None,
         amount=None,
+        amount_units=None,
         currency=None,
         expires_at=None,
-        binding=CheckoutBinding(product_url=url, sku=sku, retailer=retailer, amount=None),
-        rationale=rationale,
+        binding=CheckoutBinding(product_url=url, sku=sku, retailer=retailer, scope=None),
+        offer_state="no_offer",
+        submission_state="not_submitted",
+        application_state="not_applied",
         simulation=simulation,
-        submit_via=list(_SUBMIT_VIA),
+        rationale=rationale,
     )
 
 
-def interpret_coupon(
-    *,
-    http_status: int,
-    body: Any,
-    beat: PriceBeatCheck,
-    transport_error: Optional[str] = None,
-) -> PriceBeatCoupon:
-    """Accept only code 0 plus a non-empty payload string. Never invent a code."""
+def interpret_coupon(*, http_status: int, body: Any, offer: PriceBeatCheck, transport_error: Optional[str] = None) -> PriceBeatCoupon:
+    """Accept only status code 0 and a non-empty payload string. Never invent a code."""
 
     binding = CheckoutBinding(
-        product_url=beat.product_url,
-        sku=beat.sku,
-        retailer=beat.retailer,
-        amount=beat.discount_amount,
-        currency=beat.currency,
-        expires_at=beat.expires_at,
+        product_url=offer.product_url,
+        sku=offer.sku,
+        retailer=offer.retailer,
+        amount=offer.discount_amount,
+        currency=offer.currency,
+        expires_at=offer.expires_at,
+        scope=offer.scope,
     )
 
     def refuse(rationale: str) -> PriceBeatCoupon:
@@ -771,26 +796,29 @@ def interpret_coupon(
             issued=False,
             code=None,
             amount=None,
-            currency=beat.currency,
+            amount_units=None,
+            currency=offer.currency,
             expires_at=None,
             binding=CheckoutBinding(
-                product_url=beat.product_url,
-                sku=beat.sku,
-                retailer=beat.retailer,
+                product_url=offer.product_url,
+                sku=offer.sku,
+                retailer=offer.retailer,
                 amount=None,
-                currency=beat.currency,
+                currency=offer.currency,
+                scope=offer.scope,
             ),
-            beat_checked_at=beat.checked_at,
+            offer_state="approved",
+            submission_state="not_submitted",
+            application_state="not_applied",
             rationale=rationale,
-            submit_via=list(_SUBMIT_VIA),
         )
 
     if transport_error:
         return refuse(f"Coupon request failed: {transport_error}")
     if http_status != 200:
-        return refuse(f"Coupon HTTP {http_status}")
+        return refuse(f"Coupon HTTP {http_status}. No code was assigned.")
     if not isinstance(body, dict):
-        return refuse("Coupon response was not a JSON object")
+        return refuse("Coupon response was not a JSON object. No code was assigned.")
     status_code = body.get("code")
     if status_code not in (0, "0"):
         return refuse(
@@ -798,21 +826,29 @@ def interpret_coupon(
         )
     payload = body.get("payload")
     if not isinstance(payload, str) or not payload.strip():
-        return refuse("Coupon response did not include a code in payload.")
-    expires_at = _first_text(body, ("expiresAt", "expires_at", "expiry", "validUntil", "valid_until")) or beat.expires_at
-    api_type = body.get("type") if isinstance(body.get("type"), int) and not isinstance(body.get("type"), bool) else None
+        return refuse("Coupon response did not include a preloaded code in payload.")
+    expires_at = _first_text(body, ("expiresAt", "expires_at", "expiry", "validUntil", "valid_until")) or offer.expires_at
+    if expires_at and _parse_time(expires_at) is None:
+        return refuse(f"Coupon expiry value {expires_at!r} is not a timestamp. No code was returned.")
+    api_type = body.get("type")
+    if isinstance(api_type, bool) or not isinstance(api_type, int):
+        api_type = None
     binding.expires_at = expires_at
     return PriceBeatCoupon(
         issued=True,
         code=payload.strip(),
-        amount=beat.discount_amount,
-        currency=beat.currency,
+        amount=offer.discount_amount,
+        amount_units=_UNCONFIRMED_UNITS,
+        currency=offer.currency,
         expires_at=expires_at,
         binding=binding,
-        beat_checked_at=beat.checked_at,
+        offer_state="approved",
+        submission_state="submitted",
+        application_state="not_applied",
         rationale=(
-            "Assigned a Price Beat code that Particular Audience provisioned in the retailer promo engine. "
-            + SUBMISSION_NOTE
+            "Retrieved a preloaded code from the PA coupon service. "
+            "Particular Audience provisions that code into the retailer promo engine. "
+            + NOT_APPLIED_NOTE
         ),
         submit_via=list(_SUBMIT_VIA),
         api_status=0,
@@ -822,13 +858,12 @@ def interpret_coupon(
 
 def issue_coupon(
     settings: PriceBeatSettings,
-    store: DecisionStore,
+    relay: OfferRelay,
     product_url: str,
     customer_id: str,
     sku: Optional[str] = None,
     *,
     http_get: Callable[..., Any] = requests.get,
-    now: Optional[float] = None,
 ) -> PriceBeatCoupon:
     url = product_url.strip()
     retailer = "demo" if settings.demo else (settings.retailer or "")
@@ -836,41 +871,43 @@ def issue_coupon(
         return _coupon_refusal(
             url,
             retailer,
-            SIMULATION_NOTICE + " Demo mode does not assign a coupon and does not call the coupon API.",
-            sku=sku,
+            SIMULATION_NOTICE + " Demo mode does not retrieve a coupon and does not call the coupon service.",
+            sku=None,
             simulation=True,
         )
-    blocked = settings.live_block_reason()
-    if blocked:
-        return _coupon_refusal(url, retailer, f"Coupon tool is not configured ({blocked}).", sku=sku)
-    if not customer_id or not customer_id.strip():
-        return _coupon_refusal(url, retailer, "customer_id is required by the Price Beat coupon API (query parameter c).", sku=sku)
-    moment = time.time() if now is None else now
-    beat = store.fresh_beat(url, now=moment, ttl=settings.ttl_seconds or 0)
-    if beat is None:
+    if not settings.coupons_enabled():
         return _coupon_refusal(
             url,
             retailer,
-            "A fresh beat decision for this URL is required. Call check_price_beat and receive decision beat before assigning a code.",
-            sku=sku,
+            "Coupon retrieval is off, or live retrieval has no authenticated Price Beat context.",
         )
-    if sku and beat.sku and sku.strip() != beat.sku:
-        return _coupon_refusal(url, retailer, "sku does not match the fresh beat decision for this URL.", sku=sku)
-    discount = to_decimal(beat.discount_amount)
+    if not customer_id or not str(customer_id).strip():
+        return _coupon_refusal(url, retailer, "customer_id is required by the coupon API query parameter c.")
+    offer = relay.approved(url)
+    if offer is None:
+        return _coupon_refusal(
+            url,
+            retailer,
+            "There is no approved offer for this URL. An explicit no-offer result does not retrieve a coupon.",
+        )
+    requested = sku.strip() if isinstance(sku, str) and sku.strip() else None
+    if requested and offer.sku and requested != offer.sku:
+        return _coupon_refusal(url, retailer, "sku does not match the backend sku on the approved offer.")
+    discount = parse_amount(offer.discount_amount)[0]
     if discount is None or discount <= 0:
-        return _coupon_refusal(url, retailer, "The beat decision has no positive discount to assign.", sku=beat.sku)
-    endpoint, params, headers = build_coupon_request(settings, discount, customer_id.strip())
+        return _coupon_refusal(url, retailer, "The approved offer has no positive discount.")
+    endpoint, params, headers = build_coupon_request(settings, discount, str(customer_id).strip())
     status, body, error = _call_json(http_get, endpoint, params, headers)
     if error and status == 0:
-        return interpret_coupon(http_status=0, body=None, beat=beat, transport_error=error)
+        return interpret_coupon(http_status=0, body=None, offer=offer, transport_error=error)
     if error == "response was not JSON":
-        return interpret_coupon(http_status=status, body=None, beat=beat, transport_error="response was not JSON")
-    return interpret_coupon(http_status=status, body=body, beat=beat)
+        return interpret_coupon(http_status=status, body=None, offer=offer, transport_error="response was not JSON")
+    return interpret_coupon(http_status=status, body=body, offer=offer)
 
 
 def run_check(
     settings: PriceBeatSettings,
-    store: DecisionStore,
+    relay: OfferRelay,
     product_url: str,
     current_price: Any = None,
     sku: Optional[str] = None,
@@ -878,7 +915,7 @@ def run_check(
     http_get: Callable[..., Any] = requests.get,
 ) -> PriceBeatCheck:
     if settings.demo:
-        result = demo_price_beat(product_url, current_price, sku)
+        result = demo_price_beat(product_url, current_price, sku, mode=settings.mode)
     else:
         result = live_price_beat(
             settings,
@@ -887,15 +924,15 @@ def run_check(
             sku,
             http_get=http_get,
         )
-    store.remember(result)
+    relay.remember(result)
     return result
 
 
 def register_price_beat_tools(mcp: Any, settings: Optional[PriceBeatSettings] = None) -> list[str]:
-    """Register tools when demo mode is on, or when live Price Beat config is complete.
+    """Register the check when demo mode or live config allows it.
 
-    A missing flag or missing credentials is logged and skipped. Search tools are untouched.
-    The coupon tool is registered only when PRICE_BEAT_ENABLE_COUPONS is also on.
+    The coupon tool stays off unless PRICE_BEAT_ENABLE_COUPONS is on. Live coupon
+    retrieval also requires header or bearer auth. Search tools are not touched.
     """
 
     try:
@@ -910,16 +947,14 @@ def register_price_beat_tools(mcp: Any, settings: Optional[PriceBeatSettings] = 
             else:
                 logger.info("Price Beat tools are not registered (ENABLE_PRICE_BEAT is off).")
             if resolved.coupons:
-                logger.warning(
-                    "PRICE_BEAT_ENABLE_COUPONS is on, but check_price_beat is not registered, so no coupon tool was added."
-                )
+                logger.warning("PRICE_BEAT_ENABLE_COUPONS is on, but check_price_beat is not registered.")
             return names
 
-        store = DecisionStore()
+        relay = OfferRelay()
         if resolved.demo:
-            logger.info("Price Beat demo tool registered (simulation, no network).")
+            logger.info("Price Beat demo check registered (simulation, no network).")
         else:
-            logger.info("Price Beat tool registered (auth=%s).", resolved.auth_mode)
+            logger.info("Price Beat check registered (auth=%s).", resolved.auth_mode)
 
         @mcp.tool("check_price_beat")
         async def check_price_beat(
@@ -927,44 +962,46 @@ def register_price_beat_tools(mcp: Any, settings: Optional[PriceBeatSettings] = 
             current_price: Optional[float] = None,
             sku: Optional[str] = None,
         ) -> PriceBeatCheck:
-            """Decide whether to beat, match, affirm, or hold a product price.
+            """Relay DiscoveryOS's approved Price Beat offer, or an explicit no-offer.
 
-            product_url is the product page URL sent to the Price Beat API.
-            current_price is optional. When it is set and it differs from the feed
-            price, the decision is hold and no offer is returned.
-            This tool does not change a price and does not assign a coupon.
-            A later code, if one is assigned, is submitted by the agent as
-            discounts.codes on ACP or UCP, or in the retailer checkout. The retailer
-            redeems it.
+            Returns list price, offer price, discount, currency when present, product URL,
+            backend SKU when present, and expiry when present. Competitor price is metadata
+            and does not approve or reject the offer. This tool does not assign or apply a coupon.
             """
 
-            return run_check(resolved, store, product_url, current_price, sku)
+            return run_check(resolved, relay, product_url, current_price, sku)
 
         names.append("check_price_beat")
 
-        if resolved.coupons:
+        if resolved.coupons and not resolved.coupons_enabled():
+            logger.warning(
+                "PRICE_BEAT_ENABLE_COUPONS is on, but live coupon retrieval requires "
+                "PRICE_BEAT_AUTH=headers or bearer. The coupon tool was not registered."
+            )
+        elif resolved.coupons_enabled():
+
             @mcp.tool("issue_price_beat_coupon")
             async def issue_price_beat_coupon(
                 product_url: str,
                 customer_id: str,
                 sku: Optional[str] = None,
             ) -> PriceBeatCoupon:
-                """Assign a Price Beat code PA has already provisioned in the retailer promo engine.
+                """Retrieve the preloaded PA coupon for an approved offer. Financial write.
 
-                Financial write. Use only in a trusted retailer-controlled checkout context.
-                Requires a fresh beat decision for this same product_url from check_price_beat.
-                The code comes from the PA coupon API. This tool does not invent a code and does
-                not redeem it. Submit the returned code as discounts.codes on an ACP or UCP
-                checkout, or in the retailer's own checkout. The retailer redeems it.
-                customer_id is the coupon API's c parameter. There is no mark-as-used call.
+                Off unless PRICE_BEAT_ENABLE_COUPONS is set. Does not invent a code.
+                Requires an approved offer for this URL from check_price_beat. A no-offer
+                result retrieves nothing. The returned code is submitted, not applied:
+                the retailer checkout confirms it via discounts.applied or its promo engine.
+                customer_id is the coupon API's c parameter. There is no mark-as-used call
+                and no co-funding calculation.
                 """
 
-                return issue_coupon(resolved, store, product_url, customer_id, sku)
+                return issue_coupon(resolved, relay, product_url, customer_id, sku)
 
             names.append("issue_price_beat_coupon")
             logger.warning(
-                "issue_price_beat_coupon is enabled. It assigns a PA-provisioned code. "
-                "The agent must not redeem it."
+                "issue_price_beat_coupon is enabled. It retrieves a preloaded code. "
+                "The code is submitted, not applied, and the agent must not redeem it."
             )
         return names
     except Exception:

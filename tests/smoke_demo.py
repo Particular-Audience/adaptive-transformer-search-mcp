@@ -148,12 +148,12 @@ async def _session_checks(command: str, args: list[str], env: dict[str, str], cw
             if beat.isError:
                 raise AssertionError(f"demo price beat failed: {_text(beat)}")
             decision = json.loads(_text(beat))
-            if decision.get("decision") != "beat" or decision.get("simulation") is not True:
-                raise AssertionError(f"demo beat SKU was not a simulation beat: {decision}")
+            if decision.get("offer_state") != "approved" or decision.get("simulation") is not True:
+                raise AssertionError(f"demo offer was not an approved simulation: {decision}")
             if "SIMULATION" not in (decision.get("notice") or ""):
-                raise AssertionError(f"demo beat was not labelled simulation: {decision}")
-            if decision.get("agent_redeems") is not False:
-                raise AssertionError(f"demo beat says the agent redeems the code: {decision}")
+                raise AssertionError(f"demo offer was not labelled simulation: {decision}")
+            if decision.get("application_state") != "not_applied" or decision.get("agent_redeems") is not False:
+                raise AssertionError(f"demo offer claims the discount is applied or redeemed: {decision}")
 
 
 async def demo_lists_tools(command: str, args: list[str]) -> None:
