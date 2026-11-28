@@ -1,4 +1,8 @@
-"""Price Beat mapping, gating, and coupon assignment."""
+"""Price Beat offer relay and preloaded coupon retrieval.
+
+Fixtures copied from the public docs are marked DOC_SAMPLE.
+Other bodies are SYNTHETIC and are not claimed to be live responses.
+"""
 
 from __future__ import annotations
 
@@ -7,15 +11,13 @@ import os
 import unittest
 from decimal import Decimal
 
-import price_beat
 from price_beat import (
-    DEMO_AFFIRM_URL,
     DEMO_BEAT_URL,
-    DEMO_HOLD_URL,
-    DecisionStore,
+    DEMO_CAPPED_URL,
+    DEMO_NO_OFFER_URL,
+    OfferRelay,
     build_coupon_request,
     build_price_beat_request,
-    demo_price_beat,
     interpret_coupon,
     interpret_price_beat,
     issue_coupon,
@@ -24,12 +26,20 @@ from price_beat import (
     run_check,
 )
 
+# Public price-beat sample: https://docs.particularaudience.com/Price%20Beat/API/price-beat
+DOC_PRICE_BEAT = {"price": 1795, "bestPrice": 1616, "discountedPrice": 1615}
+# Public coupon sample: https://docs.particularaudience.com/Price%20Beat/API/coupon
+DOC_COUPON = {"code": 0, "payload": "COUPON_CODE", "type": 1}
 
-def _live(**overrides: str) -> price_beat.PriceBeatSettings:
+
+def _live(**overrides: str):
     env = {
         "ENABLE_PRICE_BEAT": "1",
         "PRICE_BEAT_API_ENDPOINT": "https://pricebeat.example",
         "PRICE_BEAT_RETAILER": "retailer-a",
+        "PRICE_BEAT_AUTH": "headers",
+        "PRICE_BEAT_CLIENT_ID": "pb-id",
+        "PRICE_BEAT_CLIENT_SECRET": "pb-secret",
     }
     env.update(overrides)
     return load_settings(env)
@@ -53,208 +63,293 @@ class _MCP:
         return decorate
 
 
-class MappingTests(unittest.TestCase):
-    def test_documented_sample_is_a_beat(self) -> None:
-        result = interpret_price_beat(
-            http_status=200,
-            body={"price": 1795, "bestPrice": 1616, "discountedPrice": 1615},
-            product_url="https://shop.example/p/drill",
-            retailer="retailer-a",
-            sku="DRILL",
-        )
-        self.assertEqual(result.decision, "beat")
-        self.assertEqual(Decimal(result.retailer_price), Decimal("1795"))
-        self.assertEqual(Decimal(result.competitor_best_price), Decimal("1616"))
-        self.assertEqual(Decimal(result.offered_price), Decimal("1615"))
+def _offer(body, **kwargs):
+    defaults = {"product_url": "https://shop.example/p/1", "retailer": "retailer-a"}
+    defaults.update(kwargs)
+    return interpret_price_beat(http_status=200, body=body, **defaults)
+
+
+class OfferRelayTests(unittest.TestCase):
+    def test_doc_sample_is_an_approved_offer_not_a_classifier_label(self) -> None:
+        result = _offer(DOC_PRICE_BEAT, sku=None)
+        self.assertEqual(result.offer_state, "approved")
+        self.assertFalse(hasattr(result, "decision") and getattr(result, "decision", None))
+        self.assertEqual(Decimal(result.list_price), Decimal("1795"))
+        self.assertEqual(Decimal(result.offer_price), Decimal("1615"))
         self.assertEqual(Decimal(result.discount_amount), Decimal("180"))
-        self.assertEqual(result.sku, "DRILL")
-        self.assertEqual(result.retailer, "retailer-a")
-        self.assertEqual(result.product_url, "https://shop.example/p/drill")
-        self.assertTrue(result.code_eligible)
+        self.assertEqual(Decimal(result.competitor_best_price), Decimal("1616"))
+        self.assertIsNone(result.currency)
+        self.assertEqual(result.amount_units, "unconfirmed_api_units")
+        self.assertEqual(result.scope, "product_url")
+        self.assertTrue(result.coupon_eligible)
+        self.assertEqual(result.application_state, "not_applied")
+        self.assertEqual(result.submission_state, "not_submitted")
         self.assertFalse(result.agent_redeems)
-        self.assertEqual(result.merchant_of_record, "retailer")
-        self.assertIn("acp.discounts.codes", result.submit_via)
-        self.assertIn("ucp.discounts.codes", result.submit_via)
-        self.assertIsNotNone(result.checked_at)
 
-    def test_match_and_affirm(self) -> None:
-        match = interpret_price_beat(
-            http_status=200,
-            body={"price": 100, "bestPrice": 90, "discountedPrice": 90, "currencyCode": "AUD"},
-            product_url="https://shop.example/p/match",
-            retailer="retailer-a",
-        )
-        self.assertEqual(match.decision, "match")
-        self.assertEqual(Decimal(match.discount_amount), Decimal("10"))
-        self.assertEqual(match.currency, "AUD")
-        self.assertFalse(match.code_eligible)
+    def test_capped_self_discount_and_missing_competitor_stay_approved(self) -> None:
+        # SYNTHETIC. A cap that does not beat the competitor is still an offer.
+        capped = _offer({"price": 100, "bestPrice": 80, "discountedPrice": 90})
+        self.assertEqual(capped.offer_state, "approved")
+        self.assertEqual(Decimal(capped.discount_amount), Decimal("10"))
+        self.assertTrue(capped.coupon_eligible)
 
-        affirm = interpret_price_beat(
-            http_status=200,
-            body={"price": "26.00", "bestPrice": "29.99", "discountedPrice": "26.00"},
-            product_url="https://shop.example/p/affirm",
-            retailer="retailer-a",
-        )
-        self.assertEqual(affirm.decision, "affirm")
-        self.assertEqual(Decimal(affirm.discount_amount), Decimal("0"))
-        self.assertFalse(affirm.code_eligible)
-        self.assertEqual(affirm.submit_via, [])
+        # SYNTHETIC. Already cheaper than the competitor, with a further self-discount.
+        self_discount = _offer({"price": 26, "bestPrice": "29.99", "discountedPrice": 24})
+        self.assertEqual(self_discount.offer_state, "approved")
+        self.assertEqual(Decimal(self_discount.discount_amount), Decimal("2"))
 
-    def test_hold_on_mismatch_partial_zero_and_missing(self) -> None:
-        mismatch = interpret_price_beat(
-            http_status=200,
-            body={"price": 1795, "bestPrice": 1616, "discountedPrice": 1615},
-            product_url="https://shop.example/p/drill",
-            retailer="retailer-a",
-            current_price=1794,
-        )
-        self.assertEqual(mismatch.decision, "hold")
-        self.assertIsNone(mismatch.offered_price)
-        self.assertIsNone(mismatch.discount_amount)
-        self.assertFalse(mismatch.code_eligible)
+        # SYNTHETIC. No competitor price at all.
+        no_competitor = _offer({"price": 50, "discountedPrice": 45, "currencyCode": "AUD"})
+        self.assertEqual(no_competitor.offer_state, "approved")
+        self.assertIsNone(no_competitor.competitor_best_price)
+        self.assertEqual(no_competitor.currency, "AUD")
+        self.assertTrue(no_competitor.coupon_eligible)
 
-        partial = interpret_price_beat(
-            http_status=200,
-            body={"price": 100, "bestPrice": 80, "discountedPrice": 90},
-            product_url="https://shop.example/p/partial",
-            retailer="retailer-a",
-        )
-        self.assertEqual(partial.decision, "hold")
-        self.assertIsNone(partial.offered_price)
-
-        zero = interpret_price_beat(
-            http_status=200,
-            body={"price": 100, "bestPrice": 80, "discountedPrice": 0},
-            product_url="https://shop.example/p/zero",
-            retailer="retailer-a",
-        )
-        self.assertEqual(zero.decision, "hold")
-        self.assertIsNone(zero.offered_price)
-        self.assertIsNone(zero.discount_amount)
-
-        missing = interpret_price_beat(
-            http_status=200,
-            body={"price": 100, "discountedPrice": 90},
-            product_url="https://shop.example/p/missing",
-            retailer="retailer-a",
-        )
-        self.assertEqual(missing.decision, "hold")
-        self.assertIsNone(missing.discount_amount)
-
-    def test_http_200_error_body_is_not_an_offer(self) -> None:
-        bodies = [
-            {"status": 422, "title": "ineligible", "price": 100, "bestPrice": 80, "discountedPrice": 79},
-            {"status": "error", "message": "unverified", "price": 100, "bestPrice": 80, "discountedPrice": 79},
+    def test_explicit_no_offer_and_invalid_amounts_assign_nothing(self) -> None:
+        cases = [
+            {"status": 422, "price": 100, "bestPrice": 80, "discountedPrice": 79},
+            {"status": "error", "price": 100, "bestPrice": 80, "discountedPrice": 79},
             {"errors": ["not found"], "price": 10, "bestPrice": 9, "discountedPrice": 8},
             {"success": False, "price": 10, "bestPrice": 9, "discountedPrice": 8},
             {"code": 1, "payload": "DO-NOT-USE", "price": 10, "bestPrice": 9, "discountedPrice": 8},
             {"verified": False, "price": 89, "bestPrice": 80, "discountedPrice": 79},
             {"eligible": False, "price": 50, "bestPrice": 40, "discountedPrice": 39},
+            {"price": 100, "bestPrice": 80},
+            {"price": 100, "bestPrice": 90, "discountedPrice": 100},
+            {"price": 100, "bestPrice": 80, "discountedPrice": 0},
+            {"price": 100, "bestPrice": 80, "discountedPrice": -1},
         ]
-        for body in bodies:
-            result = interpret_price_beat(
-                http_status=200,
-                body=body,
-                product_url="https://shop.example/p/err",
-                retailer="retailer-a",
-            )
-            self.assertEqual(result.decision, "hold", body)
-            self.assertNotEqual(result.decision, "affirm")
-            self.assertIsNone(result.offered_price, body)
+        for body in cases:
+            result = _offer(body)
+            self.assertEqual(result.offer_state, "no_offer", body)
             self.assertIsNone(result.discount_amount, body)
-            self.assertFalse(result.code_eligible, body)
+            self.assertFalse(result.coupon_eligible, body)
+            self.assertNotEqual(result.discount_amount, "101")
             self.assertNotIn("DO-NOT-USE", result.rationale)
 
-    def test_non_200_and_non_json_hold(self) -> None:
-        http = interpret_price_beat(
-            http_status=503,
-            body={"price": 10, "bestPrice": 8, "discountedPrice": 7},
-            product_url="https://shop.example/p/down",
-            retailer="retailer-a",
-        )
-        self.assertEqual(http.decision, "hold")
-        self.assertIsNone(http.offered_price)
-        empty = interpret_price_beat(
-            http_status=200,
-            body=None,
-            product_url="https://shop.example/p/down",
-            retailer="retailer-a",
-        )
-        self.assertEqual(empty.decision, "hold")
+        negative = _offer({"price": 100, "bestPrice": 80, "discountedPrice": -1})
+        self.assertIsNone(negative.offer_price)
+        self.assertIn("negative", negative.rationale)
 
-    def test_expires_at_passes_through(self) -> None:
+    def test_non_200_is_no_offer(self) -> None:
         result = interpret_price_beat(
-            http_status=200,
-            body={
-                "price": 1795,
-                "bestPrice": 1616,
-                "discountedPrice": 1615,
-                "expiresAt": "2026-12-01T00:00:00Z",
-            },
-            product_url="https://shop.example/p/drill",
+            http_status=503,
+            body=DOC_PRICE_BEAT,
+            product_url="https://shop.example/p/1",
             retailer="retailer-a",
         )
-        self.assertEqual(result.expires_at, "2026-12-01T00:00:00Z")
+        self.assertEqual(result.offer_state, "no_offer")
+        self.assertIsNone(result.discount_amount)
 
-    def test_affirm_only_never_returns_beat_or_match(self) -> None:
-        beat = interpret_price_beat(
-            http_status=200,
-            body={"price": 1795, "bestPrice": 1616, "discountedPrice": 1615},
-            product_url="https://shop.example/p/drill",
-            retailer="retailer-a",
+    def test_feed_mismatch_and_bad_expiry_are_no_offer(self) -> None:
+        mismatch = _offer(DOC_PRICE_BEAT, current_price=1794)
+        self.assertEqual(mismatch.offer_state, "no_offer")
+        self.assertFalse(mismatch.coupon_eligible)
+        expiry = _offer({**DOC_PRICE_BEAT, "expiresAt": "next tuesday"})
+        self.assertEqual(expiry.offer_state, "no_offer")
+        self.assertIn("expiry", expiry.rationale)
+        valid = _offer({**DOC_PRICE_BEAT, "expiresAt": "2026-12-01T00:00:00Z"})
+        self.assertEqual(valid.offer_state, "approved")
+        self.assertEqual(valid.expires_at, "2026-12-01T00:00:00Z")
+
+    def test_caller_sku_does_not_override_backend_sku(self) -> None:
+        same = _offer({**DOC_PRICE_BEAT, "sku": "DRILL"}, sku="DRILL")
+        self.assertEqual(same.offer_state, "approved")
+        self.assertEqual(same.sku, "DRILL")
+        conflict = _offer({**DOC_PRICE_BEAT, "sku": "DRILL"}, sku="OTHER")
+        self.assertEqual(conflict.offer_state, "no_offer")
+        self.assertEqual(conflict.sku, "DRILL")
+        self.assertFalse(conflict.coupon_eligible)
+        self.assertIn("conflicts", conflict.rationale)
+        # SYNTHETIC. Backend omitted sku, so the caller value is not written as the approved sku.
+        missing = _offer(DOC_PRICE_BEAT, sku="CALLER")
+        self.assertEqual(missing.offer_state, "approved")
+        self.assertIsNone(missing.sku)
+        self.assertEqual(missing.requested_sku, "CALLER")
+
+    def test_affirm_only_suppresses_capped_and_self_discounts(self) -> None:
+        capped = _offer(
+            {"price": 100, "bestPrice": 80, "discountedPrice": 90},
             mode="affirm_only",
         )
-        matched = interpret_price_beat(
-            http_status=200,
-            body={"price": 100, "bestPrice": 90, "discountedPrice": 90},
-            product_url="https://shop.example/p/match",
-            retailer="retailer-a",
+        self_discount = _offer(
+            {"price": 50, "discountedPrice": 45},
             mode="affirm_only",
         )
-        affirm = interpret_price_beat(
-            http_status=200,
-            body={"price": 26, "bestPrice": 30, "discountedPrice": 26},
-            product_url="https://shop.example/p/affirm",
-            retailer="retailer-a",
-            mode="affirm_only",
-        )
-        for result in (beat, matched):
-            self.assertEqual(result.decision, "hold")
-            self.assertNotIn(result.decision, {"beat", "match"})
-            self.assertIsNone(result.offered_price)
+        for result in (capped, self_discount):
+            self.assertEqual(result.offer_state, "no_offer")
             self.assertIsNone(result.discount_amount)
-            self.assertFalse(result.code_eligible)
+            self.assertFalse(result.coupon_eligible)
             self.assertIn("affirm_only", result.rationale)
-        self.assertEqual(affirm.decision, "affirm")
+
+
+class CouponContractTests(unittest.TestCase):
+    def _approved(self, body=None, **kwargs):
+        return _offer(body or DOC_PRICE_BEAT, **kwargs)
+
+    def test_doc_coupon_payload_is_the_code_and_is_not_applied(self) -> None:
+        offer = self._approved()
+        issued = interpret_coupon(http_status=200, body=DOC_COUPON, offer=offer)
+        self.assertTrue(issued.issued)
+        self.assertEqual(issued.code, "COUPON_CODE")
+        self.assertNotEqual(issued.code, "0")
+        self.assertEqual(issued.api_status, 0)
+        self.assertEqual(issued.api_type, 1)
+        self.assertEqual(Decimal(issued.amount), Decimal("180"))
+        self.assertEqual(issued.binding.product_url, offer.product_url)
+        self.assertEqual(issued.binding.retailer, "retailer-a")
+        self.assertEqual(issued.binding.amount, "180")
+        self.assertEqual(issued.submission_state, "submitted")
+        self.assertEqual(issued.application_state, "not_applied")
+        self.assertFalse(issued.agent_redeems)
+        self.assertIn("discounts.applied", issued.rationale)
+
+    def test_failed_coupon_body_does_not_leak_a_code(self) -> None:
+        refused = interpret_coupon(
+            http_status=200,
+            body={"code": 2, "payload": "SHOULD-NOT-LEAK", "type": 1},
+            offer=self._approved(),
+        )
+        self.assertFalse(refused.issued)
+        self.assertIsNone(refused.code)
+        self.assertIsNone(refused.amount)
+        self.assertEqual(refused.submission_state, "not_submitted")
+        self.assertEqual(refused.application_state, "not_applied")
+        self.assertNotIn("SHOULD-NOT-LEAK", refused.rationale)
+
+    def test_capped_offer_retrieves_a_coupon_and_no_offer_does_not(self) -> None:
+        settings = _live(PRICE_BEAT_ENABLE_COUPONS="1")
+        relay = OfferRelay()
+        calls = []
+
+        def http_get(url, params, headers, timeout):
+            calls.append((url, dict(params), dict(headers), timeout))
+            if url.endswith("/price-beat"):
+                return _Resp(200, {"price": 100, "bestPrice": 80, "discountedPrice": 90, "sku": "CAP"})
+            return _Resp(200, {"code": 0, "payload": "PRELOADED-CAP", "type": 1})
+
+        no_offer = run_check(
+            settings,
+            relay,
+            "https://shop.example/p/none",
+            http_get=lambda url, params, headers, timeout: _Resp(200, {"verified": False, "price": 89}),
+        )
+        self.assertEqual(no_offer.offer_state, "no_offer")
+        refused = issue_coupon(
+            settings, relay, "https://shop.example/p/none", "customer-1", http_get=http_get
+        )
+        self.assertFalse(refused.issued)
+        self.assertIsNone(refused.code)
+
+        approved = run_check(settings, relay, "https://shop.example/p/capped", http_get=http_get)
+        self.assertEqual(approved.offer_state, "approved")
+        self.assertEqual(Decimal(approved.discount_amount), Decimal("10"))
+        issued = issue_coupon(
+            settings, relay, "https://shop.example/p/capped", "customer-1", http_get=http_get
+        )
+        self.assertTrue(issued.issued)
+        self.assertEqual(issued.code, "PRELOADED-CAP")
+        self.assertEqual(issued.application_state, "not_applied")
+        coupon_calls = [call for call in calls if call[0].endswith("/b2b/coupon")]
+        self.assertEqual(len(coupon_calls), 1)
+        self.assertEqual(coupon_calls[0][1]["d"], "10")
+        self.assertEqual(coupon_calls[0][1]["client"], "retailer-a")
+        self.assertEqual(coupon_calls[0][1]["c"], "customer-1")
+        self.assertEqual(coupon_calls[0][2]["x-client-id"], "pb-id")
+        self.assertNotIn("search-secret", json.dumps(coupon_calls[0][2]))
+
+        # Repeat retrieval calls the service again. Local idempotency is not invented.
+        issue_coupon(settings, relay, "https://shop.example/p/capped", "customer-1", http_get=http_get)
+        self.assertEqual(len([call for call in calls if call[0].endswith("/b2b/coupon")]), 2)
+
+    def test_conflicting_sku_does_not_call_the_coupon_service(self) -> None:
+        settings = _live(PRICE_BEAT_ENABLE_COUPONS="1")
+        relay = OfferRelay()
+        run_check(
+            settings,
+            relay,
+            "https://shop.example/p/drill",
+            http_get=lambda url, params, headers, timeout: _Resp(200, {**DOC_PRICE_BEAT, "sku": "DRILL"}),
+        )
+        calls = []
+
+        def http_get(url, params, headers, timeout):
+            calls.append(url)
+            return _Resp(200, DOC_COUPON)
+
+        refused = issue_coupon(
+            settings,
+            relay,
+            "https://shop.example/p/drill",
+            "customer-1",
+            sku="OTHER",
+            http_get=http_get,
+        )
+        self.assertFalse(refused.issued)
+        self.assertIsNone(refused.code)
+        self.assertEqual(calls, [])
+
+    def test_documented_coupon_query_uses_the_offer_discount(self) -> None:
+        settings = _live()
+        endpoint, params, headers = build_coupon_request(settings, Decimal("180"), "customer-9")
+        self.assertTrue(endpoint.endswith("/b2b/coupon"))
+        self.assertEqual(params, {"d": "180", "client": "retailer-a", "c": "customer-9"})
+        self.assertEqual(headers["x-client-id"], "pb-id")
+        self.assertNotIn("search-secret", json.dumps(headers))
 
 
 class GatingTests(unittest.TestCase):
-    def test_flag_off_does_not_register(self) -> None:
+    def test_flag_off_registers_nothing(self) -> None:
         settings = load_settings(
             {
                 "PRICE_BEAT_API_ENDPOINT": "https://pricebeat.example",
                 "PRICE_BEAT_RETAILER": "retailer-a",
             }
         )
-        self.assertFalse(settings.enabled)
-        self.assertFalse(settings.check_enabled())
         mcp = _MCP()
-        names = register_price_beat_tools(mcp, settings)
-        self.assertEqual(names, [])
+        self.assertEqual(register_price_beat_tools(mcp, settings), [])
         self.assertNotIn("check_price_beat", mcp.tools)
         self.assertNotIn("issue_price_beat_coupon", mcp.tools)
 
-    def test_missing_creds_does_not_register_and_does_not_use_search_env(self) -> None:
+    def test_coupon_flag_defaults_off_and_unauthenticated_live_issuance_stays_off(self) -> None:
+        plain = _live()
+        self.assertFalse(plain.coupons)
+        mcp = _MCP()
+        self.assertEqual(register_price_beat_tools(mcp, plain), ["check_price_beat"])
+
+        unauthenticated = load_settings(
+            {
+                "ENABLE_PRICE_BEAT": "1",
+                "PRICE_BEAT_API_ENDPOINT": "https://pricebeat.example",
+                "PRICE_BEAT_RETAILER": "retailer-a",
+                "PRICE_BEAT_ENABLE_COUPONS": "1",
+            }
+        )
+        mcp = _MCP()
+        names = register_price_beat_tools(mcp, unauthenticated)
+        self.assertEqual(names, ["check_price_beat"])
+        self.assertNotIn("issue_price_beat_coupon", mcp.tools)
+
+    def test_search_credentials_are_not_price_beat_credentials(self) -> None:
         previous = {key: os.environ.get(key) for key in ("CLIENT_ID", "CLIENT_SECRET", "CLIENT_SHORTCODE")}
-        os.environ["CLIENT_ID"] = "search-id"
         os.environ["CLIENT_SECRET"] = "search-secret"
         os.environ["CLIENT_SHORTCODE"] = "search-short"
         try:
-            settings = load_settings({"ENABLE_PRICE_BEAT": "1", "PRICE_BEAT_API_ENDPOINT": "https://pricebeat.example"})
-            self.assertIsNone(settings.retailer)
-            self.assertIn("PRICE_BEAT_RETAILER", settings.live_block_reason() or "")
-            mcp = _MCP()
-            self.assertEqual(register_price_beat_tools(mcp, settings), [])
+            settings = load_settings(
+                {
+                    "ENABLE_PRICE_BEAT": "1",
+                    "PRICE_BEAT_API_ENDPOINT": "https://pricebeat.example/price-beat",
+                    "PRICE_BEAT_RETAILER": "retailer-a",
+                }
+            )
+            url, params, headers = build_price_beat_request(settings, "https://shop.example/p/1")
+            blob = json.dumps({"url": url, "params": params, "headers": headers})
+            self.assertNotIn("search-secret", blob)
+            self.assertNotIn("search-short", blob)
+            self.assertEqual(params["retailer"], "retailer-a")
+            self.assertEqual(headers, {"Accept": "application/json"})
+            self.assertTrue(url.endswith("/price-beat"))
+            self.assertNotIn("/price-beat/price-beat", url)
         finally:
             for key, value in previous.items():
                 if value is None:
@@ -262,200 +357,37 @@ class GatingTests(unittest.TestCase):
                 else:
                     os.environ[key] = value
 
-    def test_coupon_flag_defaults_off(self) -> None:
-        settings = _live()
-        self.assertFalse(settings.coupons)
-        mcp = _MCP()
-        names = register_price_beat_tools(mcp, settings)
-        self.assertEqual(names, ["check_price_beat"])
-        self.assertNotIn("issue_price_beat_coupon", mcp.tools)
-
-    def test_headers_are_not_search_credentials(self) -> None:
-        settings = _live(
-            PRICE_BEAT_AUTH="headers",
-            PRICE_BEAT_CLIENT_ID="pb-id",
-            PRICE_BEAT_CLIENT_SECRET="pb-secret",
-        )
-        os.environ["CLIENT_SECRET"] = "search-secret"
-        url, params, headers = build_price_beat_request(settings, "https://shop.example/p/1")
-        blob = json.dumps({"url": url, "params": params, "headers": headers})
-        self.assertNotIn("search-secret", blob)
-        self.assertNotIn("CLIENT_SHORTCODE", blob)
-        self.assertEqual(params["retailer"], "retailer-a")
-        self.assertEqual(headers["x-client-id"], "pb-id")
-        self.assertEqual(headers["x-client-secret"], "pb-secret")
-        self.assertNotIn("Authorization", headers)
-        self.assertTrue(url.endswith("/price-beat"))
-
-    def test_public_auth_sends_no_credential_headers(self) -> None:
-        settings = _live(PRICE_BEAT_CLIENT_ID="pb-id", PRICE_BEAT_CLIENT_SECRET="pb-secret")
-        _url, _params, headers = build_price_beat_request(settings, "https://shop.example/p/1")
-        self.assertEqual(headers, {"Accept": "application/json"})
-
-
-class CouponTests(unittest.TestCase):
-    def _beat(self) -> price_beat.PriceBeatCheck:
-        return interpret_price_beat(
-            http_status=200,
-            body={
-                "price": 1795,
-                "bestPrice": 1616,
-                "discountedPrice": 1615,
-                "currency": "AUD",
-                "sku": "DRILL",
-            },
-            product_url="https://shop.example/p/drill",
-            retailer="retailer-a",
-        )
-
-    def test_success_payload_is_the_code_and_status_zero_is_not(self) -> None:
-        beat = self._beat()
-        issued = interpret_coupon(
-            http_status=200,
-            body={"code": 0, "payload": "PB-RETAILER-CODE", "type": 1},
-            beat=beat,
-        )
-        self.assertTrue(issued.issued)
-        self.assertEqual(issued.code, "PB-RETAILER-CODE")
-        self.assertEqual(issued.api_status, 0)
-        self.assertEqual(issued.api_type, 1)
-        self.assertEqual(Decimal(issued.amount), Decimal("180"))
-        self.assertEqual(issued.binding.product_url, beat.product_url)
-        self.assertEqual(issued.binding.sku, "DRILL")
-        self.assertEqual(issued.binding.retailer, "retailer-a")
-        self.assertEqual(issued.binding.amount, issued.amount)
-        self.assertFalse(issued.agent_redeems)
-        self.assertEqual(issued.merchant_of_record, "retailer")
-        self.assertIn("ucp.discounts.codes", issued.submit_via)
-
-    def test_nonzero_status_does_not_leak_payload(self) -> None:
-        refused = interpret_coupon(
-            http_status=200,
-            body={"code": 2, "payload": "SHOULD-NOT-LEAK", "type": 1},
-            beat=self._beat(),
-        )
-        self.assertFalse(refused.issued)
-        self.assertIsNone(refused.code)
-        self.assertIsNone(refused.amount)
-        self.assertNotIn("SHOULD-NOT-LEAK", refused.rationale)
-
-    def test_assignment_requires_fresh_beat_and_calls_documented_query(self) -> None:
-        settings = _live(PRICE_BEAT_ENABLE_COUPONS="1")
-        store = DecisionStore()
-        calls = []
-
-        def http_get(url, params, headers, timeout):
-            calls.append((url, params, headers, timeout))
-            return _Resp(200, {"code": 0, "payload": "FROM-PA", "type": 1})
-
-        early = issue_coupon(settings, store, "https://shop.example/p/drill", "customer-1", http_get=http_get)
-        self.assertFalse(early.issued)
-        self.assertIsNone(early.code)
-        self.assertEqual(calls, [])
-
-        beat = run_check(
-            settings,
-            store,
-            "https://shop.example/p/drill",
-            sku="DRILL",
-            http_get=lambda url, params, headers, timeout: _Resp(
-                200, {"price": 1795, "bestPrice": 1616, "discountedPrice": 1615, "sku": "DRILL", "currency": "AUD"}
-            ),
-        )
-        self.assertEqual(beat.decision, "beat")
-        issued = issue_coupon(
-            settings,
-            store,
-            "https://shop.example/p/drill",
-            "customer-1",
-            http_get=http_get,
-            now=beat and __import__("time").time(),
-        )
-        self.assertTrue(issued.issued)
-        self.assertEqual(issued.code, "FROM-PA")
-        self.assertEqual(len(calls), 1)
-        url, params, headers, _timeout = calls[0]
-        self.assertTrue(url.endswith("/b2b/coupon"))
-        self.assertEqual(params["d"], "180")
-        self.assertEqual(params["client"], "retailer-a")
-        self.assertEqual(params["c"], "customer-1")
-        self.assertNotIn("search-secret", json.dumps(headers))
-        endpoint, built, _headers = build_coupon_request(settings, Decimal("180"), "customer-1")
-        self.assertEqual(endpoint, url)
-        self.assertEqual(built["client"], "retailer-a")
-
-    def test_sku_mismatch_and_expired_beat_do_not_call(self) -> None:
-        settings = _live(PRICE_BEAT_ENABLE_COUPONS="1")
-        store = DecisionStore()
-        run_check(
-            settings,
-            store,
-            "https://shop.example/p/drill",
-            sku="DRILL",
-            http_get=lambda url, params, headers, timeout: _Resp(
-                200, {"price": 1795, "bestPrice": 1616, "discountedPrice": 1615, "sku": "DRILL"}
-            ),
-        )
-        calls = []
-
-        def http_get(url, params, headers, timeout):
-            calls.append(url)
-            return _Resp(200, {"code": 0, "payload": "NO", "type": 1})
-
-        mismatch = issue_coupon(settings, store, "https://shop.example/p/drill", "customer-1", sku="OTHER", http_get=http_get)
-        self.assertFalse(mismatch.issued)
-        self.assertIsNone(mismatch.code)
-        stale = issue_coupon(
-            settings,
-            store,
-            "https://shop.example/p/drill",
-            "customer-1",
-            http_get=http_get,
-            now=10**12,
-        )
-        self.assertFalse(stale.issued)
-        self.assertEqual(calls, [])
-
 
 class DemoTests(unittest.TestCase):
-    def test_three_canned_skus_do_not_use_the_network(self) -> None:
+    def test_demo_catalogue_does_not_call_the_network(self) -> None:
         def explode(*_args, **_kwargs):
             raise AssertionError("demo mode called the network")
 
         settings = load_settings({"ATS_MCP_DEMO": "1"})
-        store = DecisionStore()
-        beat = run_check(settings, store, DEMO_BEAT_URL, http_get=explode)
-        affirm = run_check(settings, store, DEMO_AFFIRM_URL, http_get=explode)
-        hold = run_check(settings, store, DEMO_HOLD_URL, http_get=explode)
-        unknown = demo_price_beat("https://demo.example/products/unknown")
-        self.assertEqual(beat.decision, "beat")
-        self.assertEqual(affirm.decision, "affirm")
-        self.assertEqual(hold.decision, "hold")
-        self.assertEqual(unknown.decision, "hold")
-        for result in (beat, affirm, hold, unknown):
+        relay = OfferRelay()
+        below = run_check(settings, relay, DEMO_BEAT_URL, http_get=explode)
+        capped = run_check(settings, relay, DEMO_CAPPED_URL, http_get=explode)
+        none = run_check(settings, relay, DEMO_NO_OFFER_URL, http_get=explode)
+        self.assertEqual(below.offer_state, "approved")
+        self.assertEqual(Decimal(below.discount_amount), Decimal("7.1"))
+        self.assertEqual(capped.offer_state, "approved")
+        self.assertEqual(Decimal(capped.discount_amount), Decimal("10"))
+        self.assertEqual(none.offer_state, "no_offer")
+        self.assertFalse(none.coupon_eligible)
+        for result in (below, capped, none):
             self.assertTrue(result.simulation)
-            self.assertIn("SIMULATION", result.notice or result.rationale)
-            self.assertFalse(result.agent_redeems)
-        self.assertFalse(beat.code_eligible)
-        self.assertEqual(Decimal(beat.discount_amount), Decimal("7.10"))
-        self.assertEqual(beat.retailer, "demo")
-        self.assertEqual(beat.sku, "DEMO-BEAT")
-        self.assertIsNone(hold.offered_price)
-        self.assertEqual(Decimal(hold.retailer_price), Decimal("89"))
-        mismatch = demo_price_beat(DEMO_BEAT_URL, current_price=1)
-        self.assertEqual(mismatch.decision, "hold")
-        self.assertIsNone(mismatch.offered_price)
-        self.assertIsNone(mismatch.discount_amount)
-        coupon = issue_coupon(settings, store, DEMO_BEAT_URL, "customer-1", http_get=explode)
+            self.assertIn("SIMULATION", result.notice or "")
+            self.assertEqual(result.application_state, "not_applied")
+        coupon = issue_coupon(settings, relay, DEMO_CAPPED_URL, "customer-1", http_get=explode)
         self.assertFalse(coupon.issued)
         self.assertIsNone(coupon.code)
         self.assertTrue(coupon.simulation)
+        self.assertEqual(coupon.application_state, "not_applied")
 
-    def test_demo_registers_check_but_not_coupon_by_default(self) -> None:
-        settings = load_settings({"ATS_MCP_DEMO": "1", "PRICE_BEAT_ENABLE_COUPONS": "0"})
+    def test_demo_registers_the_check_and_not_the_coupon_tool(self) -> None:
+        settings = load_settings({"ATS_MCP_DEMO": "1"})
         mcp = _MCP()
-        names = register_price_beat_tools(mcp, settings)
-        self.assertEqual(names, ["check_price_beat"])
+        self.assertEqual(register_price_beat_tools(mcp, settings), ["check_price_beat"])
 
 
 if __name__ == "__main__":

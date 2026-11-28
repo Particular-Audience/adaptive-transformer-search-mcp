@@ -9,8 +9,8 @@
 - Add `glama.json` so the Glama listing can be claimed, and a tag workflow that pushes `ghcr.io/particular-audience/adaptive-transformer-search-mcp` and publishes to PyPI with trusted publishing.
 - Drop unused dependencies (`fastembed`, `mcp-use`, `gql`, `requests-toolbelt`). `fastembed` pulled a large ONNX runtime that the server never imported.
 - Pass the startup auth check into the FastMCP constructor. It was previously assigned after FastMCP had already copied its lifespan, so the check never ran. Demo mode skips it. A failed live check is logged and does not stop the process.
-- Add `check_price_beat`. It registers in demo mode, or when `ENABLE_PRICE_BEAT` is on and the Price Beat endpoint, retailer, and selected auth are set. Missing config does not stop the server. Decisions are `beat`, `match`, `affirm`, or `hold`. A failed check, an HTTP 200 error body, an unverified or ineligible product, or a feed price that differs from `current_price` is `hold`, with no offer and no zero discount. `PRICE_BEAT_MODE=affirm_only` never returns `beat` or `match`.
-- Add `issue_price_beat_coupon`, off unless `PRICE_BEAT_ENABLE_COUPONS` is on. It assigns a code from the PA coupon API for a fresh beat on that URL. It does not invent a code. The retailer, which already has the code in its promo engine, redeems it after the agent submits `discounts.codes` on ACP or UCP, or uses the retailer's own checkout.
+- Add `check_price_beat` as a thin relay of DiscoveryOS's approved offer: list price, offer price, discount, currency when present, product URL, backend SKU when present, and expiry when present. An explicit no-offer assigns nothing. A capped or self-discount remains available when it does not beat a competitor. The server does not infer beat, match, or affirm, and it does not enforce competitor, SKU, or basket policy.
+- Add `issue_price_beat_coupon`, off unless `PRICE_BEAT_ENABLE_COUPONS` is on. Live retrieval also requires header or bearer auth. It returns the preloaded code from the PA coupon service for an approved offer and does not invent one. The code is submitted, not applied. Co-funding is not calculated here.
 
 ## 0.1.0
 
