@@ -369,7 +369,9 @@ async def perform_search(
                     response.raise_for_status()  # Will raise HTTPError
             response.raise_for_status()
             data = response.json()
-            payload = data.get("payload")
+            if data.get("type") == -1:
+                raise HTTPException(status_code=500, detail="Search API reported a failed request")
+            payload = data.get("payload") or {}
             logger.info(f"Search API response: {payload}")
             execution_time_ms = int((time.time() - start_time) * 1000)
             total_results = payload.get("total_results", 0)
@@ -382,12 +384,18 @@ async def perform_search(
                 total_results=total_results,
                 page_size=page_size
             )
+            rows = payload.get("result")
+            if rows is None:
+                rows = payload.get("results", [])
+            redirects = payload.get("redirects")
+            if redirects is None:
+                redirects = payload.get("redirect_url")
             return SearchResponse(
-                results=payload.get("results", []),
+                results=rows,
                 pagination=pagination,
                 aggregations=payload.get("aggregations"),
-                suggestions=payload.get("suggestions", {}).get("fuzzy_suggestions", []),
-                redirect_url=payload.get("redirect_url"),
+                suggestions=payload.get("suggestions", {}).get("fuzzy_suggestions", []) if isinstance(payload.get("suggestions"), dict) else [],
+                redirect_url=redirects,
                 execution_time_ms=execution_time_ms
             )
         except requests.HTTPError as e:

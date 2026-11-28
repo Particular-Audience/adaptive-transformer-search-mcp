@@ -74,10 +74,10 @@ class OfferRelayTests(unittest.TestCase):
         result = _offer(DOC_PRICE_BEAT, sku=None)
         self.assertEqual(result.offer_state, "approved")
         self.assertFalse(hasattr(result, "decision") and getattr(result, "decision", None))
-        self.assertEqual(Decimal(result.list_price), Decimal("1795"))
-        self.assertEqual(Decimal(result.offer_price), Decimal("1615"))
+        self.assertEqual(Decimal(result.price), Decimal("1795"))
+        self.assertEqual(Decimal(result.discountedPrice), Decimal("1615"))
         self.assertEqual(Decimal(result.discount_amount), Decimal("180"))
-        self.assertEqual(Decimal(result.competitor_best_price), Decimal("1616"))
+        self.assertEqual(Decimal(result.bestPrice), Decimal("1616"))
         self.assertIsNone(result.currency)
         self.assertEqual(result.amount_units, "unconfirmed_api_units")
         self.assertEqual(result.scope, "product_url")
@@ -101,7 +101,7 @@ class OfferRelayTests(unittest.TestCase):
         # SYNTHETIC. No competitor price at all.
         no_competitor = _offer({"price": 50, "discountedPrice": 45, "currencyCode": "AUD"})
         self.assertEqual(no_competitor.offer_state, "approved")
-        self.assertIsNone(no_competitor.competitor_best_price)
+        self.assertIsNone(no_competitor.bestPrice)
         self.assertEqual(no_competitor.currency, "AUD")
         self.assertTrue(no_competitor.coupon_eligible)
 
@@ -128,7 +128,7 @@ class OfferRelayTests(unittest.TestCase):
             self.assertNotIn("DO-NOT-USE", result.rationale)
 
         negative = _offer({"price": 100, "bestPrice": 80, "discountedPrice": -1})
-        self.assertIsNone(negative.offer_price)
+        self.assertIsNone(negative.discountedPrice)
         self.assertIn("negative", negative.rationale)
 
     def test_non_200_is_no_offer(self) -> None:
@@ -191,10 +191,9 @@ class CouponContractTests(unittest.TestCase):
         offer = self._approved()
         issued = interpret_coupon(http_status=200, body=DOC_COUPON, offer=offer)
         self.assertTrue(issued.issued)
-        self.assertEqual(issued.code, "COUPON_CODE")
-        self.assertNotEqual(issued.code, "0")
-        self.assertEqual(issued.api_status, 0)
-        self.assertEqual(issued.api_type, 1)
+        self.assertEqual(issued.payload, "COUPON_CODE")
+        self.assertEqual(issued.code, 0)
+        self.assertEqual(issued.type, 1)
         self.assertEqual(Decimal(issued.amount), Decimal("180"))
         self.assertEqual(issued.binding.product_url, offer.product_url)
         self.assertEqual(issued.binding.retailer, "retailer-a")
@@ -211,6 +210,7 @@ class CouponContractTests(unittest.TestCase):
             offer=self._approved(),
         )
         self.assertFalse(refused.issued)
+        self.assertIsNone(refused.payload)
         self.assertIsNone(refused.code)
         self.assertIsNone(refused.amount)
         self.assertEqual(refused.submission_state, "not_submitted")
@@ -248,7 +248,8 @@ class CouponContractTests(unittest.TestCase):
             settings, relay, "https://shop.example/p/capped", "customer-1", http_get=http_get
         )
         self.assertTrue(issued.issued)
-        self.assertEqual(issued.code, "PRELOADED-CAP")
+        self.assertEqual(issued.payload, "PRELOADED-CAP")
+        self.assertEqual(issued.code, 0)
         self.assertEqual(issued.application_state, "not_applied")
         coupon_calls = [call for call in calls if call[0].endswith("/b2b/coupon")]
         self.assertEqual(len(coupon_calls), 1)
@@ -311,12 +312,13 @@ class GatingTests(unittest.TestCase):
         self.assertNotIn("check_price_beat", mcp.tools)
         self.assertNotIn("issue_price_beat_coupon", mcp.tools)
 
-    def test_coupon_flag_defaults_off_and_unauthenticated_live_issuance_stays_off(self) -> None:
+    def test_coupon_flag_defaults_off_and_documented_get_needs_no_auth_header(self) -> None:
         plain = _live()
         self.assertFalse(plain.coupons)
         mcp = _MCP()
         self.assertEqual(register_price_beat_tools(mcp, plain), ["check_price_beat"])
 
+        # The published coupon example is a GET with no Authorization header.
         unauthenticated = load_settings(
             {
                 "ENABLE_PRICE_BEAT": "1",
@@ -327,8 +329,10 @@ class GatingTests(unittest.TestCase):
         )
         mcp = _MCP()
         names = register_price_beat_tools(mcp, unauthenticated)
-        self.assertEqual(names, ["check_price_beat"])
-        self.assertNotIn("issue_price_beat_coupon", mcp.tools)
+        self.assertEqual(names, ["check_price_beat", "issue_price_beat_coupon"])
+        _url, _params, headers = build_price_beat_request(unauthenticated, "https://shop.example/p/1")
+        self.assertNotIn("Authorization", headers)
+        self.assertNotIn("x-client-id", headers)
 
     def test_search_credentials_are_not_price_beat_credentials(self) -> None:
         previous = {key: os.environ.get(key) for key in ("CLIENT_ID", "CLIENT_SECRET", "CLIENT_SHORTCODE")}
