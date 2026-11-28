@@ -1,0 +1,45 @@
+# Stdio start for Smithery. This file does not submit the server.
+# Demo mode is the example. Live credentials stay out of the example.
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    properties:
+      demo:
+        type: boolean
+        default: true
+        description: Start with illustrative results and no live credentials.
+      clientId:
+        type: string
+        description: Live Search CLIENT_ID. Leave empty in demo mode.
+      clientShortcode:
+        type: string
+        description: Live Search CLIENT_SHORTCODE.
+      clientSecret:
+        type: string
+        description: Live Search CLIENT_SECRET.
+      authEndpoint:
+        type: string
+        description: Live token endpoint.
+      searchApiEndpoint:
+        type: string
+        description: Live Search API endpoint.
+  commandFunction: |
+    (config) => {
+      const env = { MCP_TRANSPORT: "stdio" };
+      if (config.demo !== false) {
+        env.ATS_MCP_DEMO = "1";
+      }
+      if (config.clientId) env.CLIENT_ID = config.clientId;
+      if (config.clientShortcode) env.CLIENT_SHORTCODE = config.clientShortcode;
+      if (config.clientSecret) env.CLIENT_SECRET = config.clientSecret;
+      if (config.authEndpoint) env.AUTH_ENDPOINT = config.authEndpoint;
+      if (config.searchApiEndpoint) env.SEARCH_API_ENDPOINT = config.searchApiEndpoint;
+      return {
+        command: "uvx",
+        args: ["particular-audience-ats-mcp"],
+        env
+      };
+    }
+  exampleConfig:
+    demo: true

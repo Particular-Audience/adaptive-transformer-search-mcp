@@ -6,8 +6,10 @@
 #   docker run -i --rm -e ATS_MCP_DEMO=1 particular-audience-ats-mcp
 # Live:
 #   docker run -i --rm --env-file .env particular-audience-ats-mcp
-# SSE (HOST, PORT, and MESSAGE_PATH apply only to this transport):
-#   docker run --rm -p 3000:3000 -e MCP_TRANSPORT=sse -e ATS_MCP_DEMO=1 particular-audience-ats-mcp
+# SSE or streamable HTTP. The process binds 127.0.0.1 unless HOST=0.0.0.0.
+#   docker run --rm -p 3000:3000 -e MCP_TRANSPORT=streamable-http -e HOST=0.0.0.0 -e ATS_MCP_DEMO=1 particular-audience-ats-mcp
+# Optional inbound bearer (stdio ignores it):
+#   docker run --rm -p 3000:3000 -e MCP_TRANSPORT=sse -e HOST=0.0.0.0 -e MCP_INBOUND_BEARER_TOKEN=replace-me -e ATS_MCP_DEMO=1 particular-audience-ats-mcp
 
 FROM python:3.11-slim
 

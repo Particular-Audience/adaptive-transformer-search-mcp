@@ -1,0 +1,21 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.particular-audience/adaptive-transformer-search-mcp",
+  "title": "Adaptive Transformer Search",
+  "description": "Search a catalog and check Price Beat for an offer or no offer.",
+  "version": "0.2.0",
+  "repository": {
+    "url": "https://github.com/particular-audience/adaptive-transformer-search-mcp",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "particular-audience-ats-mcp",
+      "version": "0.2.0",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

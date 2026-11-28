@@ -15,6 +15,9 @@ from price_beat import (
     DEMO_BEAT_URL,
     DEMO_CAPPED_URL,
     DEMO_NO_OFFER_URL,
+    DEMO_SELF_URL,
+    demo_search_products,
+    resolve_demo_currency,
     OfferRelay,
     build_coupon_request,
     build_price_beat_request,
@@ -382,16 +385,73 @@ class DemoTests(unittest.TestCase):
             self.assertTrue(result.simulation)
             self.assertIn("SIMULATION", result.notice or "")
             self.assertEqual(result.application_state, "not_applied")
+        self.assertEqual(below.currency, "USD")
+        self.assertIn("Illustrative", below.currency_note or "")
+        self.assertIn("metadata only", below.reason or "")
         coupon = issue_coupon(settings, relay, DEMO_CAPPED_URL, "customer-1", http_get=explode)
-        self.assertFalse(coupon.issued)
-        self.assertIsNone(coupon.code)
+        self.assertTrue(coupon.issued)
+        self.assertEqual(coupon.code, 0)
+        self.assertEqual(coupon.payload, "DEMO-PB-CAP1")
         self.assertTrue(coupon.simulation)
+        self.assertFalse(coupon.code_redeemable)
+        self.assertEqual(coupon.validity_window, "30 minutes")
+        self.assertIn("demo value", (coupon.validity_note or "").lower())
+        self.assertIn("non-redeemable", coupon.rationale)
         self.assertEqual(coupon.application_state, "not_applied")
+        self.assertFalse(coupon.agent_redeems)
+        refused = issue_coupon(settings, relay, DEMO_NO_OFFER_URL, "customer-1", http_get=explode)
+        self.assertFalse(refused.issued)
+        self.assertIsNone(refused.payload)
+        self.assertIn("Do not invent", refused.rationale)
 
-    def test_demo_registers_the_check_and_not_the_coupon_tool(self) -> None:
+    def test_self_discount_currency_and_locale_stay_illustrative(self) -> None:
+        settings = load_settings({"ATS_MCP_DEMO": "1"})
+        relay = OfferRelay()
+        offered = run_check(settings, relay, DEMO_SELF_URL)
+        self.assertEqual(offered.offer_state, "approved")
+        self.assertEqual(offered.price, "100")
+        self.assertEqual(offered.discountedPrice, "95")
+        self.assertEqual(offered.discount_amount, "5")
+        self.assertIsNone(offered.bestPrice)
+        self.assertEqual(offered.currency, "USD")
+        self.assertIn("self-discount", offered.reason or "")
+        by_id = run_check(settings, relay, "DEMO-SELF", currency="gbp")
+        self.assertEqual(by_id.product_url, DEMO_SELF_URL)
+        self.assertEqual(by_id.currency, "GBP")
+        self.assertEqual(by_id.price, "100")
+        self.assertEqual(by_id.discountedPrice, "95")
+        self.assertIn("Illustrative", by_id.currency_note or "")
+        by_locale = run_check(settings, relay, DEMO_SELF_URL, locale="en-AU")
+        self.assertEqual(by_locale.currency, "AUD")
+        self.assertEqual(by_locale.discountedPrice, "95")
+        self.assertEqual(resolve_demo_currency("usd1"), ("USD", resolve_demo_currency("usd1")[1]))
+        self.assertIn("not an ISO 4217", resolve_demo_currency("usd1")[1])
+        self.assertEqual(resolve_demo_currency(locale="fr_FR")[0], "EUR")
+        products, code, note = demo_search_products()
+        self.assertEqual(code, "USD")
+        self.assertGreaterEqual(len(products), 4)
+        ids = {item["id"] for item in products}
+        self.assertEqual(ids, {"DEMO-SELF", "DEMO-BEAT", "DEMO-CAPPED", "DEMO-NO-OFFER"})
+        for item in products:
+            self.assertTrue(item["url"].startswith("https://example.com/"))
+            self.assertEqual(item["currency"], "USD")
+            self.assertEqual(item["sku"], item["id"])
+            self.assertTrue(item["title"])
+            self.assertIn("Illustrative", item["currency_note"])
+        self.assertIn("Illustrative", note)
+        coupon = issue_coupon(settings, relay, "DEMO-SELF", "customer-9")
+        self.assertEqual(coupon.payload, "DEMO-PB-SLF1")
+        self.assertFalse(coupon.code_redeemable)
+        self.assertTrue(coupon.simulation)
+        self.assertEqual(coupon.currency, "AUD")
+
+    def test_demo_registers_the_check_and_the_coupon_tool(self) -> None:
         settings = load_settings({"ATS_MCP_DEMO": "1"})
         mcp = _MCP()
-        self.assertEqual(register_price_beat_tools(mcp, settings), ["check_price_beat"])
+        self.assertEqual(
+            register_price_beat_tools(mcp, settings),
+            ["check_price_beat", "issue_price_beat_coupon"],
+        )
 
 
 if __name__ == "__main__":

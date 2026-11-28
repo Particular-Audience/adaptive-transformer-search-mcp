@@ -17,18 +17,20 @@ Configuration:
     working directory). Demo mode (ATS_MCP_DEMO=1) starts without credentials
     and returns canned results.
 
-    - ATS_MCP_DEMO: Set to 1 to start without credentials (canned results)
-    - MCP_TRANSPORT: stdio (default) or sse
+    - ATS_MCP_DEMO: Set to 1 to start without credentials (illustrative results)
+    - MCP_TRANSPORT: stdio (default), sse, or streamable-http
+    - MCP_INBOUND_BEARER_TOKEN: optional bearer required on sse and streamable-http
     - AUTH_ENDPOINT: Authentication endpoint (live search)
     - SEARCH_API_ENDPOINT: Search API endpoint (live search)
     - CLIENT_ID: Client ID for authentication (required in live mode)
     - CLIENT_SHORTCODE: Client shortcode (required in live mode)
     - CLIENT_SECRET: Client secret for authentication (required in live mode)
-    - HOST: SSE bind host (default: 0.0.0.0). Ignored for stdio.
-    - PORT: SSE bind port (default: 3000). Ignored for stdio.
-    - MESSAGE_PATH: SSE message path (default: /mcp/messages/). Ignored for stdio.
+    - HOST: HTTP bind host (default: 127.0.0.1). Ignored for stdio.
+    - PORT: HTTP bind port (default: 3000). Ignored for stdio.
+    - MESSAGE_PATH: SSE message path (default: /mcp/messages/). SSE only.
 """
 
+import hmac
 import os
 import sys
 import time
@@ -41,7 +43,7 @@ import requests
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 from mcp.server.fastmcp import FastMCP, Context
-from price_beat import register_price_beat_tools
+from price_beat import demo_search_products, register_price_beat_tools
 
 # Import dotenv for environment variable loading
 from dotenv import load_dotenv
@@ -93,30 +95,127 @@ def fail(message: str) -> NoReturn:
     raise SystemExit(2)
 
 
+_HTTP_TRANSPORTS = {"sse", "streamable-http"}
+
+
 def resolve_transport() -> str:
-    """Return stdio or sse. Empty MCP_TRANSPORT means stdio."""
+    """Return stdio, sse, or streamable-http. Empty MCP_TRANSPORT means stdio."""
     raw = os.environ.get("MCP_TRANSPORT", "stdio")
     transport = (raw or "stdio").strip().lower() or "stdio"
-    if transport not in {"stdio", "sse"}:
-        fail(f"MCP_TRANSPORT must be 'stdio' or 'sse' (got {raw!r}).")
+    if transport == "streamable_http":
+        transport = "streamable-http"
+    if transport not in {"stdio", *_HTTP_TRANSPORTS}:
+        fail(
+            "MCP_TRANSPORT must be 'stdio', 'sse', or 'streamable-http' "
+            f"(got {raw!r})."
+        )
     return transport
 
 
-def apply_sse_settings(server: FastMCP) -> tuple[str, int, str]:
-    """Apply HOST, PORT, and MESSAGE_PATH. Called only for the SSE transport."""
-    host = os.environ.get("HOST", "0.0.0.0")
+def apply_http_settings(server: FastMCP, transport: str) -> tuple[str, int, str]:
+    """Apply HOST and PORT for SSE and streamable HTTP. MESSAGE_PATH is SSE only.
+
+    The default host is 127.0.0.1. Set HOST=0.0.0.0 to publish a container port.
+    """
+    host = os.environ.get("HOST", "127.0.0.1")
     raw_port = os.environ.get("PORT", "3000")
+    label = "SSE" if transport == "sse" else "streamable HTTP"
     try:
         port = int(raw_port)
     except (TypeError, ValueError):
-        fail(f"PORT must be an integer for SSE (got {raw_port!r}).")
+        fail(f"PORT must be an integer for {label} (got {raw_port!r}).")
     if not 0 < port < 65536:
-        fail(f"PORT must be between 1 and 65535 for SSE (got {port}).")
+        fail(f"PORT must be between 1 and 65535 for {label} (got {port}).")
     message_path = os.environ.get("MESSAGE_PATH", "/mcp/messages/")
     server.settings.host = host
     server.settings.port = port
-    server.settings.message_path = message_path
+    if transport == "sse":
+        server.settings.message_path = message_path
     return host, port, message_path
+
+
+class _InboundBearer:
+    """Reject HTTP requests that do not present the configured bearer token."""
+
+    def __init__(self, app: Any, token: str) -> None:
+        self.app = app
+        self._token = token.encode("utf-8")
+
+    async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        presented = b""
+        for key, value in scope.get("headers") or []:
+            if key.lower() == b"authorization":
+                presented = value
+                break
+        expected = b"Bearer " + self._token
+        if len(presented) != len(expected):
+            hmac.compare_digest(expected, expected)
+            authorized = False
+        else:
+            authorized = hmac.compare_digest(presented, expected)
+        if not authorized:
+            body = b"Unauthorized"
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 401,
+                    "headers": [
+                        (b"content-type", b"text/plain"),
+                        (b"content-length", str(len(body)).encode("ascii")),
+                        (b"www-authenticate", b"Bearer"),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": body})
+            return
+        await self.app(scope, receive, send)
+
+
+def run_server(server: FastMCP, transport: str) -> None:
+    """Start stdio, SSE, or streamable HTTP. Optional bearer applies to HTTP only."""
+    token = os.environ.get("MCP_INBOUND_BEARER_TOKEN", "").strip()
+    if transport == "stdio":
+        if token:
+            logger.warning(
+                "MCP_INBOUND_BEARER_TOKEN is set but stdio has no HTTP request to authenticate. "
+                "The token applies only to sse and streamable-http."
+            )
+        server.run(transport="stdio")
+        return
+
+    host, port, message_path = apply_http_settings(server, transport)
+    if transport == "sse":
+        logger.info(
+            "Starting Adaptive Transformer Search MCP (SSE) on http://%s:%s (message path %s)",
+            host,
+            port,
+            message_path,
+        )
+    else:
+        logger.info(
+            "Starting Adaptive Transformer Search MCP (streamable HTTP) on http://%s:%s/mcp",
+            host,
+            port,
+        )
+    if not token:
+        try:
+            server.run(transport=transport)
+        except ValueError as exc:
+            fail(
+                f"This mcp package cannot run transport {transport!r} ({exc}). "
+                "Install mcp>=1.30."
+            )
+        return
+
+    logger.info("Inbound bearer auth is required for %s.", transport)
+    app = server.sse_app() if transport == "sse" else server.streamable_http_app()
+    import uvicorn
+
+    config = uvicorn.Config(_InboundBearer(app, token), host=host, port=port, log_level="info")
+    uvicorn.Server(config).run()
 
 # Core models
 class FilterSpec(BaseModel):
@@ -233,28 +332,46 @@ def _demo_search_response(
     size: int,
     filters: Optional[List[FilterSpec]],
     sort_fields: Optional[List[SortSpec]],
+    currency: Optional[str] = None,
+    locale: Optional[str] = None,
 ) -> SearchResponse:
-    """One small canned hit, marked demo in the result and in aggregations."""
-    page_size = size if size and size > 0 else 1
-    result = {
-        "demo": True,
-        "notice": DEMO_NOTICE,
-        "sku": "DEMO-1",
-        "title": "Demo product",
-        "query": query,
-        "applied_filters": _jsonable(filters or []),
-        "applied_sort": _jsonable(sort_fields or []),
-    }
+    """Illustrative catalogue. Each product id chains into check_price_beat."""
+    products, code, currency_note = demo_search_products(currency, locale)
+    page_size = size if size and size > 0 else len(products)
+    start_at = start if start and start > 0 else 0
+    page = []
+    for item in products[start_at : start_at + page_size]:
+        row = dict(item)
+        row["query"] = query
+        row["applied_filters"] = _jsonable(filters or [])
+        row["applied_sort"] = _jsonable(sort_fields or [])
+        row["notice"] = DEMO_NOTICE
+        page.append(row)
+    total = len(products)
+    total_pages = max(1, (total + page_size - 1) // page_size)
+    notice = (
+        DEMO_NOTICE
+        + " Prices are illustrative. Filters and sort are not applied to this catalogue. "
+        + currency_note
+    )
     return SearchResponse(
-        results=[result],
+        results=page,
         pagination=PaginationInfo(
-            current_page=(start // page_size) + 1,
-            total_pages=1,
-            total_results=1,
+            current_page=(start_at // page_size) + 1,
+            total_pages=total_pages,
+            total_results=total,
             page_size=page_size,
         ),
-        aggregations={"demo": True, "notice": DEMO_NOTICE},
-        suggestions=["DEMO: canned suggestion"],
+        aggregations={
+            "demo": True,
+            "illustrative": True,
+            "notice": notice,
+            "query": query,
+            "currency": code,
+            "currency_note": currency_note,
+            "next_tool": "check_price_beat",
+        },
+        suggestions=["DEMO: illustrative catalogue, not a live search"],
         redirect_url=None,
         execution_time_ms=0,
     )
@@ -266,7 +383,9 @@ async def perform_search(
     start: int = 0,
     size: int = 20,
     filters: List[FilterSpec] = None,
-    sort_fields: List[SortSpec] = None
+    sort_fields: List[SortSpec] = None,
+    currency: Optional[str] = None,
+    locale: Optional[str] = None,
 ) -> SearchResponse:
     """
     Perform product search using the Search API.
@@ -286,7 +405,7 @@ async def perform_search(
     """
     if demo_mode():
         logger.info("Demo search for %r (no Particular Audience API call)", query)
-        return _demo_search_response(query, start, size, filters, sort_fields)
+        return _demo_search_response(query, start, size, filters, sort_fields, currency, locale)
 
     if not SEARCH_API_ENDPOINT:
         raise HTTPException(
@@ -437,13 +556,15 @@ async def server_lifespan(app: FastMCP):
     logger.info("Server shutting down")
 
 
-# HOST, PORT, and MESSAGE_PATH are applied in main() only when transport is sse.
+# HOST and PORT are applied in main() for sse and streamable-http.
 # Passing lifespan here is required: FastMCP copies it during construction.
 mcp_server = FastMCP(
     name="Adaptive Transformer Search",
     instructions=(
-        "Search a product catalog with Particular Audience Adaptive Transformer Search. "
-        "In demo mode (ATS_MCP_DEMO=1) the search tools and the Price Beat check return canned results and do not call the API. "
+        "Search a catalog, then check_price_beat, then issue_price_beat_coupon only for an approved offer. "
+        "Price Beat is an offer or no offer. Do not invent a discount. "
+        "Checkout submits a returned code via ACP or UCP discounts.codes or the retailer site. "
+        "Demo mode (ATS_MCP_DEMO=1) returns illustrative products and a non-redeemable DEMO-PB-XXXX code."
     ),
     lifespan=server_lifespan,
     log_level="INFO",
@@ -452,39 +573,32 @@ mcp_server = FastMCP(
 # Register MCP tools
 @mcp_server.tool("search")
 async def search(
-    query: str, 
-    start: int = 0, 
+    query: str,
+    start: int = 0,
     size: int = 20,
     filters: List[FilterSpec] = None,
+    currency: Optional[str] = None,
+    locale: Optional[str] = None,
     ctx: Context = None
 ) -> SearchResponse:
+    """Call this first when the user wants products.
+
+    Pass query, and optional start, size, and filters. Optional currency is an ISO 4217 code. Optional locale is a BCP 47 tag such as en-GB. In demo mode, currency or locale prices the same illustrative catalogue (100 stays 100); the default is USD when neither is passed, and every demo currency is labelled illustrative. Live mode ignores currency and locale and returns whatever the Search API returns. Do not convert live prices.
+
+    Tell the user the titles, prices, currency, and product URLs, and that no Price Beat check has happened yet. Do not invent a discount from the search price. If the call errors, say the search failed and do not offer a discount.
+
+    Next tool: check_price_beat with the product url. In demo mode the product id or SKU also works. Checkout is not this step.
     """
-    Execute a product search with optional filters.
-    
-    Parameters:
-    - query: The search query text (e.g., "blue shirts", "tires", "dress")
-    - start: Starting position for pagination (0-based index)
-    - size: Number of results to return per page
-    - filters: Optional list of filters to narrow search results
-      Format: [{"field": "color", "value": "blue", "operator": "eq"}]
-      Supported operators: 
-        - "eq" (equals): {"field": "color", "value": "blue", "operator": "eq"}
-        - "range" (for min/max values): {"field": "price", "value": {"min": 20, "max": 100}, "operator": "range"}
-    
-    Returns:
-    - SearchResponse object containing results, pagination info, and optional metadata
-      
-    Authentication is handled automatically using environment variables.
-    """
-    # Log the search request
     if ctx:
         await ctx.info(f"Searching for '{query}' on website: {CLIENT_ID}")
-    
+
     return await perform_search(
         query=query,
         start=start,
         size=size,
-        filters=filters
+        filters=filters,
+        currency=currency,
+        locale=locale,
     )
 
 # Add specialized search tool
@@ -494,33 +608,28 @@ async def filtered_search(
     filters: List[FilterSpec],
     start: int = 0,
     size: int = 20,
+    currency: Optional[str] = None,
+    locale: Optional[str] = None,
     ctx: Context = None
 ) -> SearchResponse:
-    """
-    Search products with specific filters.
-    
-    Parameters:
-    - query: The search query text (can be empty if using filters only)
-    - filters: List of filters to narrow search results
-      Format: [{"field": "field_name", "value": value, "operator": "eq"}]
-      Examples:
-        - Category filter: {"field": "product_category", "value": "Clothing > Shirts", "operator": "eq"}
-        - Color filter: {"field": "color", "value": "blue", "operator": "eq"}
-        - Price range: {"field": "price", "value": {"min": 20, "max": 100}, "operator": "range"}
-    - start: Starting position for pagination (0-based index)
-    - size: Number of results to return per page
-    
-    Returns:
-    - SearchResponse object containing results, pagination info, and optional metadata
+    """Call this first when the user wants products and already has filters. Same chain as search.
+
+    Pass query and filters (field, value, operator eq or range). Optional start, size, currency (ISO 4217), and locale. Demo mode returns the illustrative catalogue and does not apply the filters; say that. Live mode sends the filters to the Search API and ignores currency and locale.
+
+    Tell the user the titles, prices, and URLs. Do not invent a discount. If the call errors, say the search failed and do not offer a discount.
+
+    Next tool: check_price_beat with the product url (demo id or SKU also works). Then issue_price_beat_coupon only for an approved offer. Checkout submits the code via ACP or UCP discounts.codes or the retailer site.
     """
     if ctx:
         await ctx.info(f"Filtered search for '{query}' with filters: {filters}")
-    
+
     return await perform_search(
         query=query,
         start=start,
         size=size,
-        filters=filters
+        filters=filters,
+        currency=currency,
+        locale=locale,
     )
 
 # Add sorted search tool
@@ -531,36 +640,29 @@ async def sorted_search(
     start: int = 0,
     size: int = 20,
     filters: List[FilterSpec] = None,
+    currency: Optional[str] = None,
+    locale: Optional[str] = None,
     ctx: Context = None
 ) -> SearchResponse:
-    """
-    Search products with custom sorting options.
-    
-    Parameters:
-    - query: The search query text (can be empty if using filters only)
-    - sort: List of sort specifications to order results
-      Format: [{"field": "field_name", "order": "asc|desc", "type": "number|text|date"}]
-      Examples:
-        - Price (lowest first): {"field": "price", "order": "asc", "type": "number"}
-        - Popularity (highest first): {"field": "popularity", "order": "desc", "type": "number"}
-        - Name (alphabetical): {"field": "title", "order": "asc", "type": "text"}
-    - start: Starting position for pagination (0-based index)
-    - size: Number of results to return per page
-    - filters: Optional list of filters to narrow search results
-      Same format as the 'filters' parameter in the search and filtered_search tools
-    
-    Returns:
-    - SearchResponse object containing results, pagination info, and optional metadata
+    """Call this first when the user wants products in a chosen order. Same chain as search.
+
+    Pass query and sort (field, order asc or desc, type number, text, or date). Optional start, size, filters, currency (ISO 4217), and locale. Demo mode returns the illustrative catalogue and does not apply sort or filters; say that. Live mode sends them to the Search API and ignores currency and locale.
+
+    Tell the user the titles, prices, and URLs. Do not invent a discount. If the call errors, say the search failed and do not offer a discount.
+
+    Next tool: check_price_beat with the product url (demo id or SKU also works). Then issue_price_beat_coupon only for an approved offer. Checkout submits the code via ACP or UCP discounts.codes or the retailer site.
     """
     if ctx:
         await ctx.info(f"Sorted search for '{query}' with sort: {sort}")
-    
+
     return await perform_search(
         query=query,
         start=start,
         size=size,
         filters=filters or [],
-        sort_fields=sort
+        sort_fields=sort,
+        currency=currency,
+        locale=locale,
     )
 
 
@@ -623,20 +725,34 @@ async def search_docs_resource() -> str:
                 }
             }
         },
-        "tools": {
+            "tools": {
             "search": {
-                "description": "Basic search with optional filters",
-                "parameters": ["query", "start", "size", "filters"]
+                "description": "Call first for products. Next is check_price_beat. Do not invent a discount.",
+                "parameters": ["query", "start", "size", "filters", "currency", "locale"]
             },
             "filtered_search": {
-                "description": "Search with mandatory filters",
-                "parameters": ["query", "filters", "start", "size"]
+                "description": "Call first when filters are required. Next is check_price_beat.",
+                "parameters": ["query", "filters", "start", "size", "currency", "locale"]
             },
             "sorted_search": {
-                "description": "Search with custom sorting options",
-                "parameters": ["query", "sort", "start", "size", "filters"]
+                "description": "Call first when a sort is required. Next is check_price_beat.",
+                "parameters": ["query", "sort", "start", "size", "filters", "currency", "locale"]
+            },
+            "check_price_beat": {
+                "description": "Call after search. Returns an offer or no_offer. Next is issue_price_beat_coupon only when approved.",
+                "parameters": ["product_url", "current_price", "sku", "currency", "locale"]
+            },
+            "issue_price_beat_coupon": {
+                "description": "Call only after an approved offer. Checkout then submits the code. Do not invent a code.",
+                "parameters": ["product_url", "customer_id", "sku"]
             }
         },
+        "agent_flow": [
+            "search or filtered_search or sorted_search",
+            "check_price_beat",
+            "issue_price_beat_coupon only when offer_state is approved",
+            "checkout submits the code via ACP or UCP discounts.codes or the retailer site",
+        ],
         "sorting": {
             "description": "Sorting specifications for sorted_search tool",
             "sort_spec": {
@@ -902,7 +1018,7 @@ register_price_beat_tools(mcp_server)
 
 
 def main() -> None:
-    """Start the server on stdio (default) or SSE.
+    """Start the server on stdio (default), SSE, or streamable HTTP.
 
     Live mode exits here when CLIENT_ID, CLIENT_SHORTCODE, or CLIENT_SECRET
     is missing. Demo mode (ATS_MCP_DEMO=1) starts without those variables.
@@ -910,7 +1026,7 @@ def main() -> None:
     transport = resolve_transport()
     if demo_mode():
         logger.info(
-            "ATS_MCP_DEMO is set: tools return canned results and credentials are not required."
+            "ATS_MCP_DEMO is set: tools return illustrative results and credentials are not required."
         )
     else:
         missing = missing_live_credentials()
@@ -923,18 +1039,9 @@ def main() -> None:
                 + ". Set them, or start demo mode with ATS_MCP_DEMO=1."
             )
 
-    if transport == "sse":
-        host, port, message_path = apply_sse_settings(mcp_server)
-        logger.info(
-            "Starting Adaptive Transformer Search MCP (SSE) on http://%s:%s (message path %s)",
-            host,
-            port,
-            message_path,
-        )
-    else:
+    if transport == "stdio":
         logger.info("Starting Adaptive Transformer Search MCP on stdio")
-
-    mcp_server.run(transport=transport)
+    run_server(mcp_server, transport)
 
 
 if __name__ == "__main__":

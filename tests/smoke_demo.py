@@ -21,6 +21,8 @@ import sys
 import tempfile
 import time
 import tomllib
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 from mcp import ClientSession, StdioServerParameters
@@ -30,7 +32,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SERVER_FILE = ROOT / "mcp_search_server.py"
 ENTRY_POINT = "particular-audience-ats-mcp"
 SEARCH_TOOLS = {"search", "filtered_search", "sorted_search"}
-DEMO_TOOLS = SEARCH_TOOLS | {"check_price_beat"}
+DEMO_TOOLS = SEARCH_TOOLS | {"check_price_beat", "issue_price_beat_coupon"}
 EXPECTED_RESOURCES = {
     "resource://search/docs",
     "resource://search/response-schema",
@@ -68,6 +70,26 @@ def assert_packaging() -> None:
     if glama.get("$schema") != "https://glama.ai/mcp/schemas/server.json":
         raise AssertionError("glama.json schema does not match the Glama server schema")
 
+    registry = json.loads((ROOT / "server.json").read_text(encoding="utf-8"))
+    if registry.get("name") != "io.github.particular-audience/adaptive-transformer-search-mcp":
+        raise AssertionError(f"server.json name is {registry.get('name')!r}")
+    description = registry.get("description") or ""
+    if not description or len(description) > 100:
+        raise AssertionError(f"server.json description length is {len(description)}")
+    if registry.get("version") != project["version"]:
+        raise AssertionError("server.json version does not match pyproject")
+    packages = registry.get("packages") or []
+    if not packages or packages[0].get("identifier") != "particular-audience-ats-mcp":
+        raise AssertionError(f"server.json packages are {packages!r}")
+    if (packages[0].get("transport") or {}).get("type") != "stdio":
+        raise AssertionError("server.json package transport is not stdio")
+
+    smithery = (ROOT / "smithery.yaml").read_text(encoding="utf-8")
+    if "startCommand" not in smithery or "stdio" not in smithery:
+        raise AssertionError("smithery.yaml is missing a stdio start command")
+    if "ATS_MCP_DEMO" not in smithery:
+        raise AssertionError("smithery.yaml does not show demo mode")
+
 
 def require_entry_point() -> str:
     found = shutil.which(ENTRY_POINT)
@@ -94,8 +116,10 @@ async def _session_checks(command: str, args: list[str], env: dict[str, str], cw
             names = {tool.name for tool in listed.tools}
             if names != DEMO_TOOLS:
                 raise AssertionError(f"tools/list returned {sorted(names)}")
-            if "issue_price_beat_coupon" in names:
-                raise AssertionError("coupon tool is registered in demo mode without PRICE_BEAT_ENABLE_COUPONS")
+            for tool in listed.tools:
+                text = tool.description or ""
+                if "Next" not in text and "next" not in text:
+                    raise AssertionError(f"{tool.name} description does not say what comes next: {text!r}")
 
             resources = await session.list_resources()
             uris = {str(item.uri) for item in resources.resources}
@@ -136,24 +160,84 @@ async def _session_checks(command: str, args: list[str], env: dict[str, str], cw
                 if "DEMO" not in notice or "No Particular Audience API was called" not in notice:
                     raise AssertionError(f"{tool_name} notice is not clearly demo: {notice!r}")
                 results = payload.get("results") or []
-                if len(results) != 1 or results[0].get("demo") is not True:
-                    raise AssertionError(f"{tool_name} did not return one canned demo hit: {results}")
-                if results[0].get("query") != query:
-                    raise AssertionError(f"{tool_name} did not echo query {query!r}: {results[0]}")
+                if len(results) < 2:
+                    raise AssertionError(f"{tool_name} did not return several demo products: {results}")
+                for hit in results:
+                    for field in ("id", "sku", "title", "url", "price", "currency"):
+                        if not hit.get(field):
+                            raise AssertionError(f"{tool_name} hit is missing {field}: {hit}")
+                    if hit.get("demo") is not True or "example.com" not in hit["url"]:
+                        raise AssertionError(f"{tool_name} hit is not an illustrative example.com product: {hit}")
+                    if "Illustrative" not in (hit.get("currency_note") or ""):
+                        raise AssertionError(f"{tool_name} currency is not labelled illustrative: {hit}")
+                if payload["aggregations"].get("query") != query:
+                    raise AssertionError(f"{tool_name} did not echo query {query!r}: {payload['aggregations']}")
+
+            priced = await session.call_tool(
+                "search",
+                {"query": "walking shoes", "size": 10, "currency": "GBP"},
+            )
+            if priced.isError:
+                raise AssertionError(f"currency search failed: {_text(priced)}")
+            priced_body = json.loads(_text(priced))
+            if priced_body["aggregations"].get("currency") != "GBP":
+                raise AssertionError(f"demo currency was not GBP: {priced_body['aggregations']}")
+            if any(hit.get("currency") != "GBP" or hit.get("price") != "100.00" for hit in priced_body["results"] if hit.get("id") == "DEMO-SELF"):
+                raise AssertionError(f"self-discount example was not 100 GBP: {priced_body['results']}")
 
             beat = await session.call_tool(
                 "check_price_beat",
-                {"product_url": "https://demo.example/products/beat-sku"},
+                {"product_url": "DEMO-SELF", "currency": "GBP"},
             )
             if beat.isError:
                 raise AssertionError(f"demo price beat failed: {_text(beat)}")
             decision = json.loads(_text(beat))
             if decision.get("offer_state") != "approved" or decision.get("simulation") is not True:
                 raise AssertionError(f"demo offer was not an approved simulation: {decision}")
+            if decision.get("price") != "100" or decision.get("discountedPrice") != "95":
+                raise AssertionError(f"self-discount was not 100 to 95: {decision}")
+            if decision.get("currency") != "GBP" or "Illustrative" not in (decision.get("currency_note") or ""):
+                raise AssertionError(f"demo currency was not illustrative GBP: {decision}")
             if "SIMULATION" not in (decision.get("notice") or ""):
                 raise AssertionError(f"demo offer was not labelled simulation: {decision}")
             if decision.get("application_state") != "not_applied" or decision.get("agent_redeems") is not False:
                 raise AssertionError(f"demo offer claims the discount is applied or redeemed: {decision}")
+            if not decision.get("reason"):
+                raise AssertionError(f"demo offer did not relay a reason: {decision}")
+
+            coupon = await session.call_tool(
+                "issue_price_beat_coupon",
+                {"product_url": "DEMO-SELF", "customer_id": "demo-customer"},
+            )
+            if coupon.isError:
+                raise AssertionError(f"demo coupon failed: {_text(coupon)}")
+            issued = json.loads(_text(coupon))
+            payload_code = issued.get("payload") or ""
+            if not issued.get("issued") or not payload_code.startswith("DEMO-PB-") or len(payload_code) != len("DEMO-PB-XXXX"):
+                raise AssertionError(f"demo coupon was not DEMO-PB-XXXX: {issued}")
+            if issued.get("simulation") is not True or issued.get("code_redeemable") is not False:
+                raise AssertionError(f"demo coupon was not a non-redeemable simulation: {issued}")
+            if issued.get("validity_window") != "30 minutes" or "demo value" not in (issued.get("validity_note") or "").lower():
+                raise AssertionError(f"demo validity was not labelled: {issued}")
+
+            none = await session.call_tool(
+                "check_price_beat",
+                {"product_url": "https://example.com/products/no-offer-sku"},
+            )
+            if none.isError:
+                raise AssertionError(f"demo no-offer failed: {_text(none)}")
+            no_offer = json.loads(_text(none))
+            if no_offer.get("offer_state") != "no_offer":
+                raise AssertionError(f"expected no_offer: {no_offer}")
+            refused = await session.call_tool(
+                "issue_price_beat_coupon",
+                {"product_url": "https://example.com/products/no-offer-sku", "customer_id": "demo-customer"},
+            )
+            if refused.isError:
+                raise AssertionError(f"demo no-offer coupon failed: {_text(refused)}")
+            refusal = json.loads(_text(refused))
+            if refusal.get("issued") is not False or refusal.get("payload"):
+                raise AssertionError(f"no-offer invented a code: {refusal}")
 
 
 async def demo_lists_tools(command: str, args: list[str]) -> None:
@@ -238,18 +322,18 @@ def invalid_transport_exits(command: str, args: list[str]) -> None:
         )
 
 
-def sse_demo_listens_and_bad_port_fails(command: str, args: list[str]) -> None:
+def _http_listens(command: str, args: list[str], transport: str) -> None:
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
 
     env = base_env(
         ATS_MCP_DEMO="1",
-        MCP_TRANSPORT="sse",
+        MCP_TRANSPORT=transport,
         HOST="127.0.0.1",
         PORT=str(port),
     )
-    with tempfile.TemporaryDirectory(prefix="ats-mcp-sse-") as cwd:
+    with tempfile.TemporaryDirectory(prefix=f"ats-mcp-{transport}-") as cwd:
         proc = subprocess.Popen(
             [command, *args],
             cwd=cwd,
@@ -263,14 +347,14 @@ def sse_demo_listens_and_bad_port_fails(command: str, args: list[str]) -> None:
             while time.time() < deadline:
                 if proc.poll() is not None:
                     err = proc.stderr.read() if proc.stderr else ""
-                    raise AssertionError(f"SSE demo process exited early ({proc.returncode}): {err}")
+                    raise AssertionError(f"{transport} demo process exited early ({proc.returncode}): {err}")
                 try:
                     with socket.create_connection(("127.0.0.1", port), timeout=0.3):
                         break
                 except OSError:
                     time.sleep(0.2)
             else:
-                raise AssertionError(f"SSE demo did not listen on 127.0.0.1:{port}")
+                raise AssertionError(f"{transport} demo did not listen on 127.0.0.1:{port}")
         finally:
             proc.terminate()
             try:
@@ -279,6 +363,9 @@ def sse_demo_listens_and_bad_port_fails(command: str, args: list[str]) -> None:
                 proc.kill()
                 proc.wait(timeout=10)
 
+
+def sse_demo_listens_and_bad_port_fails(command: str, args: list[str]) -> None:
+    _http_listens(command, args, "sse")
     bad = base_env(ATS_MCP_DEMO="1", MCP_TRANSPORT="sse", PORT="not-a-port")
     with tempfile.TemporaryDirectory(prefix="ats-mcp-sse-port-") as cwd:
         proc = subprocess.run(
@@ -294,6 +381,59 @@ def sse_demo_listens_and_bad_port_fails(command: str, args: list[str]) -> None:
         raise AssertionError(
             f"SSE did not reject a non-integer PORT (code {proc.returncode}).\n{proc.stderr}"
         )
+
+
+def streamable_bearer_rejects_missing_token(command: str, args: list[str]) -> None:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    env = base_env(
+        ATS_MCP_DEMO="1",
+        MCP_TRANSPORT="streamable-http",
+        HOST="127.0.0.1",
+        PORT=str(port),
+        MCP_INBOUND_BEARER_TOKEN="demo-token",
+    )
+    url = f"http://127.0.0.1:{port}/mcp"
+    with tempfile.TemporaryDirectory(prefix="ats-mcp-bearer-") as cwd:
+        proc = subprocess.Popen(
+            [command, *args],
+            cwd=cwd,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                if proc.poll() is not None:
+                    err = proc.stderr.read() if proc.stderr else ""
+                    raise AssertionError(f"bearer demo exited early ({proc.returncode}): {err}")
+                try:
+                    urllib.request.urlopen(url, timeout=0.5)
+                except urllib.error.HTTPError as exc:
+                    if exc.code == 401:
+                        break
+                except OSError:
+                    time.sleep(0.2)
+            else:
+                raise AssertionError("streamable HTTP did not return 401 without a bearer token")
+            request = urllib.request.Request(url, headers={"Authorization": "Bearer demo-token"})
+            try:
+                urllib.request.urlopen(request, timeout=2)
+            except urllib.error.HTTPError as exc:
+                if exc.code == 401:
+                    raise AssertionError("valid bearer token was rejected")
+            except OSError as exc:
+                raise AssertionError(f"authed streamable HTTP request failed: {exc}") from exc
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=10)
 
 
 def docker_demo() -> None:
@@ -369,6 +509,8 @@ def main() -> None:
         print(f"transport and SSE checks via {label}...")
         invalid_transport_exits(command, args)
         sse_demo_listens_and_bad_port_fails(command, args)
+        _http_listens(command, args, "streamable-http")
+        streamable_bearer_rejects_missing_token(command, args)
     docker_demo()
     print("smoke ok: demo mode listed the search tools and check_price_beat with no credentials")
 

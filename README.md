@@ -1,65 +1,19 @@
 # Adaptive Transformer Search MCP Server
 
-This MCP (Model Context Protocol) server provides access to [Particular Audience's Adaptive Transformer Search (ATS)](https://particularaudience.com/search/) - an AI-powered eCommerce search solution that harnesses the power of Large Language Models to understand customer search intent and eliminate zero search results.
+Agent-facing summary. This server searches a retailer's catalog with Particular Audience Adaptive Transformer Search, then checks DiscoveryOS Price Beat for that product. To the agent, Price Beat is an offer or no offer. Particular Audience decides eligibility in the DiscoveryOS backend. This server relays that result and, when asked, retrieves a preloaded coupon code. It does not invent a discount.
 
-## What is Adaptive Transformer Search?
+Call the tools in this order:
 
-Adaptive Transformer Search (ATS) represents a revolutionary leap beyond traditional keyword-based search and basic catalog browsing. Unlike conventional search that relies on exact token matching, ATS uses the same transformer technology behind OpenAI's GPT and Google's translation systems to understand the semantic meaning and intent behind customer queries. This enables the system to understand the difference between "chocolate milk" and "milk chocolate," handle natural language queries, and provide relevant results even when exact keyword matches don't exist.
+1. `search`, `filtered_search`, or `sorted_search` to find products.
+2. `check_price_beat` with the product URL. In demo mode the product id or SKU also works.
+3. `issue_price_beat_coupon` only when `offer_state` is `approved` and the user wants a code.
+4. Checkout submits the code through ACP or UCP `discounts.codes`, or the retailer's own coupon field. The agent does not apply or redeem it.
 
-### Benefits Over Traditional Search
+If a tool returns `no_offer`, `issued: false`, or an error, tell the user there is no discount and stop. Do not make up a price or a code.
 
-ATS addresses the $300 billion search problem in eCommerce by eliminating the need for manual synonym rules, redirects, and ongoing search maintenance. Traditional keyword search requires extensive manual configuration and often fails when customers use natural language or misspellings. ATS automatically understands customer intent, reducing zero search results by up to 70% while increasing search revenue by 20% and eliminating 99% of manual search management work.
+Demo mode (`ATS_MCP_DEMO=1`) needs no credentials. Search returns several illustrative products on `example.com`, each with an id, title, URL, price, and currency, and each id chains into `check_price_beat`. The canned outcomes are an approved offer, a capped offer, a self-discount of 100 to 95, and no offer. They are reported only as `approved` or `no_offer`, plus the relayed `reason`. The coupon tool returns a fake `DEMO-PB-XXXX` code marked simulation and non-redeemable, with a 30-minute validity labelled as a demo value. Pass optional `currency` (ISO 4217) and/or `locale` to price that same example in the user's currency. The default is USD. Every demo currency is illustrative. Live mode returns the backend payload as-is and does not convert currency.
 
-### Merchandising Control for Retailers
-
-One of the key advantages of ATS is the ability for retailers to maintain merchandising control over how LLMs interpret and rank search results. Retailers can boost specific products, brands, or categories within search results based on promotional campaigns, inventory levels, or margin objectives. This ensures that while the AI provides intelligent, relevant results, retailers retain the ability to influence discovery in alignment with their business goals.
-
-### Enabling Retail Media in LLM Discovery
-
-ATS seamlessly integrates retail media capabilities into the search experience, allowing sponsored products to be intelligently woven into search results. This creates new revenue opportunities for retailers while maintaining relevance and user experience. The system can prioritize sponsored products when they genuinely match customer intent, creating a win-win scenario for retailers, advertisers, and customers.
-
-## Features
-
-This MCP server provides three main search tools that interface with the Particular Audience Search API, giving you access to all ATS capabilities:
-
-- **Search**: Adaptive Transformer Search with natural language understanding, optional filters, and pagination
-- **Filtered Search**: ATS search with required filters to narrow results while maintaining semantic understanding
-- **Sorted Search**: ATS search with custom sorting options (price, popularity, etc.) and merchandising control
-
-The server handles authentication automatically and provides comprehensive error handling and retry logic. All searches benefit from ATS's transformer technology, eliminating zero search results and providing intelligent, relevant product matches.
-
-## ATS Capabilities Available Through This MCP Server
-
-When you use this MCP server, you get access to all Adaptive Transformer Search capabilities:
-
-### Natural Language Understanding
-- Understands semantic meaning behind queries (e.g., "chocolate milk" vs "milk chocolate")
-- Handles natural language queries like "comfortable shoes for walking under $100"
-- Processes misspellings and variations automatically
-
-### Intelligent Search Results
-- Eliminates zero search results by up to 70%
-- Provides relevant results even when exact keyword matches don't exist
-- Understands product relationships and context
-
-### Merchandising Control
-- Boost specific products, brands, or categories in search results
-- Control ranking based on promotional campaigns, inventory, or margin objectives
-- Maintain business control while leveraging AI intelligence
-
-### Retail Media Integration
-- Seamlessly integrate sponsored products into search results
-- Maintain relevance while creating revenue opportunities
-- Intelligent placement of retail media content
-
-### Zero Manual Maintenance
-- No need for synonym rules, redirects, or manual search configuration
-- Automatically adapts to changes in user behavior and catalog data
-- Reduces manual search management work by 99%
-
-## Connecting to Onsite LLM/Chat Agents
-
-This MCP server enables seamless integration of ATS into your existing LLM-powered chat agents and discovery experiences. By connecting this server to your onsite AI assistant, customers can now search your product catalog using natural language through chat interfaces. The AI can understand complex queries like "show me comfortable shoes for walking that are under $100" and return relevant results, even if the customer doesn't use exact product names or categories. This creates a more intuitive, conversational shopping experience that feels natural to customers while driving higher conversion rates.
+Live calls follow the Particular Audience docs: [Price Beat](https://docs.particularaudience.com/Price%20Beat/API/price-beat), [coupon](https://docs.particularaudience.com/Price%20Beat/API/coupon), and Search.
 
 ## Install
 
@@ -69,7 +23,7 @@ Python 3.11 or newer is required. The default transport is stdio: the process sp
 
 ### Demo
 
-No credentials. Search tools return one canned product marked `demo` and do not call the Particular Audience API.
+No credentials. Search returns the illustrative `example.com` catalogue. `check_price_beat` and `issue_price_beat_coupon` stay on the canned path and do not call the Particular Audience API.
 
 ```bash
 ATS_MCP_DEMO=1 uvx particular-audience-ats-mcp
@@ -109,7 +63,7 @@ Live container, stdio:
 docker run -i --rm --env-file .env ghcr.io/particular-audience/adaptive-transformer-search-mcp:0.2.0
 ```
 
-SSE is optional. `HOST`, `PORT`, and `MESSAGE_PATH` are read only when `MCP_TRANSPORT=sse`.
+SSE and streamable HTTP are optional. `HOST` defaults to `127.0.0.1`. Set `HOST=0.0.0.0` when a container should publish the port. `PORT` applies to both HTTP transports. `MESSAGE_PATH` is read only when `MCP_TRANSPORT=sse`. Streamable HTTP is served at `/mcp`. Set `MCP_INBOUND_BEARER_TOKEN` to require `Authorization: Bearer <token>` on SSE and streamable HTTP. Stdio ignores that variable. Leave it unset to allow unauthenticated HTTP, which is appropriate only on localhost.
 
 ```bash
 docker run --rm -p 3000:3000 -e MCP_TRANSPORT=sse -e ATS_MCP_DEMO=1 -e PORT=3000 ghcr.io/particular-audience/adaptive-transformer-search-mcp:0.2.0
@@ -226,15 +180,16 @@ For a demo with no credentials, set `"ATS_MCP_DEMO": "1"` and omit the five live
 | Variable | When | Default | Purpose |
 | --- | --- | --- | --- |
 | `ATS_MCP_DEMO` | optional | unset | `1`, `true`, `yes`, or `on` starts without credentials and returns canned results marked demo. Any other value is live mode. |
-| `MCP_TRANSPORT` | optional | `stdio` | `stdio` or `sse`. |
+| `MCP_TRANSPORT` | optional | `stdio` | `stdio`, `sse`, or `streamable-http`. |
 | `CLIENT_ID` | live | | Particular Audience client / website id. |
 | `CLIENT_SHORTCODE` | live | | Client shortcode sent with each search. |
 | `CLIENT_SECRET` | live | | Client secret for the token request. |
 | `AUTH_ENDPOINT` | live search | | Token endpoint. |
 | `SEARCH_API_ENDPOINT` | live search | | Search endpoint. |
-| `HOST` | SSE only | `0.0.0.0` | Bind address. |
-| `PORT` | SSE only | `3000` | Bind port. |
-| `MESSAGE_PATH` | SSE only | `/mcp/messages/` | Path for SSE POST messages. |
+| `HOST` | HTTP only | `127.0.0.1` | Bind address for SSE and streamable HTTP. Use `0.0.0.0` to publish a container port. |
+| `PORT` | HTTP only | `3000` | Bind port for SSE and streamable HTTP. |
+| `MESSAGE_PATH` | SSE only | `/mcp/messages/` | Path for SSE POST messages. Streamable HTTP stays on `/mcp`. |
+| `MCP_INBOUND_BEARER_TOKEN` | HTTP only | unset | When set, SSE and streamable HTTP require this bearer token. Stdio ignores it. |
 | `ENABLE_PRICE_BEAT` | optional | off | Register `check_price_beat` when the Price Beat endpoint, retailer, and selected auth are set. |
 | `PRICE_BEAT_API_ENDPOINT` | live Price Beat | | Origin for `/price-beat` and `/b2b/coupon`. |
 | `PRICE_BEAT_RETAILER` | live Price Beat | | `retailer` / coupon `client` value. Not read from `CLIENT_SHORTCODE`. |
@@ -279,13 +234,16 @@ The coupon page describes `d` as the discount to apply, with an example of $10 p
 
 Trade Media co-funding is calculated after confirmed redemptions at the agreed percentage and settled retrospectively. This server does not calculate it.
 
-Demo mode (`ATS_MCP_DEMO=1`) registers `check_price_beat` with three synthetic products and does not call the network. The coupon tool stays off, and demo mode does not return a code.
+Demo mode (`ATS_MCP_DEMO=1`) registers `check_price_beat` and `issue_price_beat_coupon` and does not call the network. Search returns the same products. Currency defaults to USD and is illustrative in every currency you pass. The coupon tool returns `DEMO-PB-XXXX`, `simulation: true`, `code_redeemable: false`, and `validity_window: "30 minutes"` with a note that the window is a demo value.
 
-| URL | What the simulated response shows |
-| --- | --- |
-| `https://demo.example/products/beat-sku` | Approved. `price` 119, `bestPrice` 112, `discountedPrice` 111.90. |
-| `https://demo.example/products/capped-sku` | Approved. `price` 100, `bestPrice` 80, `discountedPrice` 90. The offer does not undercut `bestPrice`. |
-| `https://demo.example/products/no-offer-sku` | `no_offer`. No coupon. |
+| Id | URL | What the simulated response shows |
+| --- | --- | --- |
+| `DEMO-SELF` | `https://example.com/products/self-discount` | Approved self-discount. `price` 100, no `bestPrice`, `discountedPrice` 95. Coupon `DEMO-PB-SLF1`. |
+| `DEMO-BEAT` | `https://example.com/products/beat-sku` | Approved. `price` 119, `bestPrice` 112, `discountedPrice` 111.90. Coupon `DEMO-PB-BEA1`. |
+| `DEMO-CAPPED` | `https://example.com/products/capped-sku` | Approved. `price` 100, `bestPrice` 80, `discountedPrice` 90. The offer does not undercut `bestPrice`. Coupon `DEMO-PB-CAP1`. |
+| `DEMO-NO-OFFER` | `https://example.com/products/no-offer-sku` | `no_offer`. No coupon. Do not invent one. |
+
+`server.json` is the manifest for the official MCP registry. `smithery.yaml` is the stdio start command for Smithery. Neither file publishes the server. Submitting them is a separate step after the package is on PyPI.
 
 ### Glama
 
