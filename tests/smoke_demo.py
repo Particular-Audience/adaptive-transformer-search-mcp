@@ -32,7 +32,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SERVER_FILE = ROOT / "mcp_search_server.py"
 ENTRY_POINT = "particular-audience-ats-mcp"
 SEARCH_TOOLS = {"search", "filtered_search", "sorted_search"}
-DEMO_TOOLS = SEARCH_TOOLS | {"check_price_beat", "issue_price_beat_coupon"}
+DEMO_TOOLS = SEARCH_TOOLS | {"check_price_beat", "issue_price_beat_coupon", "get_agentic_readiness"}
+LIVE_TOOLS = SEARCH_TOOLS | {"get_agentic_readiness"}
 EXPECTED_RESOURCES = {
     "resource://search/docs",
     "resource://search/response-schema",
@@ -120,6 +121,15 @@ async def _session_checks(command: str, args: list[str], env: dict[str, str], cw
                 text = tool.description or ""
                 if "Next" not in text and "next" not in text:
                     raise AssertionError(f"{tool.name} description does not say what comes next: {text!r}")
+
+            readiness = await session.call_tool("get_agentic_readiness", {})
+            if readiness.isError:
+                raise AssertionError(f"get_agentic_readiness failed: {_text(readiness)}")
+            readiness_text = _text(readiness)
+            if "Adaptive Transformer Search" not in readiness_text:
+                raise AssertionError(f"readiness omitted Adaptive Transformer Search: {readiness_text}")
+            if "Agentic Transaction Surface" in readiness_text:
+                raise AssertionError(f"readiness used the wrong ATS expansion: {readiness_text}")
 
             resources = await session.list_resources()
             uris = {str(item.uri) for item in resources.resources}
@@ -292,7 +302,7 @@ async def live_mode_does_not_return_demo(command: str, args: list[str]) -> None:
                 await session.initialize()
                 listed = await session.list_tools()
                 names = {tool.name for tool in listed.tools}
-                if names != SEARCH_TOOLS:
+                if names != LIVE_TOOLS:
                     raise AssertionError(f"live tools/list returned {sorted(names)}")
                 if "check_price_beat" in names or "issue_price_beat_coupon" in names:
                     raise AssertionError(f"Price Beat tools registered without ENABLE_PRICE_BEAT: {sorted(names)}")

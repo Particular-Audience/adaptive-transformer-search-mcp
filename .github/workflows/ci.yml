@@ -21,5 +21,7 @@ jobs:
         run: uv sync --frozen --python 3.11
       - name: Price Beat unit tests
         run: uv run --python 3.11 python tests/test_price_beat.py
+      - name: ATS name
+        run: uv run --python 3.11 python tests/test_agentic_readiness.py
       - name: Demo mode lists tools with no credentials
         run: uv run --python 3.11 python tests/smoke_demo.py

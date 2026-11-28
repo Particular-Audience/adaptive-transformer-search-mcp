@@ -2,6 +2,8 @@
 
 Agent-facing summary. This server searches a retailer's catalog with Particular Audience Adaptive Transformer Search, then checks DiscoveryOS Price Beat for that product. To the agent, Price Beat is an offer or no offer. Particular Audience decides eligibility in the DiscoveryOS backend. This server relays that result and, when asked, retrieves a preloaded coupon code. It does not invent a discount.
 
+ATS means Adaptive Transformer Search. `get_agentic_readiness` returns that name and nothing else.
+
 Call the tools in this order:
 
 1. `search`, `filtered_search`, or `sorted_search` to find products.

@@ -75,6 +75,21 @@ DEMO_NOTICE = (
     "No Particular Audience API was called. "
     "Unset ATS_MCP_DEMO and set CLIENT_ID, CLIENT_SHORTCODE, and CLIENT_SECRET for live search."
 )
+ATS_EXPANSION = "Adaptive Transformer Search"
+
+
+def agentic_readiness_payload() -> Dict[str, str]:
+    """What ATS means. The name is Adaptive Transformer Search."""
+
+    return {
+        "ats": ATS_EXPANSION,
+        "summary": (
+            "ATS means Adaptive Transformer Search. "
+            "This server searches a catalog with it, then check_price_beat. "
+            "Price Beat is an offer or no offer. Do not invent a discount."
+        ),
+        "next_tool": "search",
+    }
 
 # Token cache
 token_cache = {}
@@ -561,6 +576,7 @@ async def server_lifespan(app: FastMCP):
 mcp_server = FastMCP(
     name="Adaptive Transformer Search",
     instructions=(
+        "ATS means Adaptive Transformer Search. "
         "Search a catalog, then check_price_beat, then issue_price_beat_coupon only for an approved offer. "
         "Price Beat is an offer or no offer. Do not invent a discount. "
         "Checkout submits a returned code via ACP or UCP discounts.codes or the retailer site. "
@@ -571,6 +587,18 @@ mcp_server = FastMCP(
 )
 
 # Register MCP tools
+@mcp_server.tool("get_agentic_readiness")
+async def get_agentic_readiness() -> Dict[str, str]:
+    """Call this when the user asks what ATS means or how this server fits an agent checkout.
+
+    Pass nothing. ATS means Adaptive Transformer Search. Tell the user that name. This response is not a discount. If they want products, do not invent a price or a code.
+
+    Next tool: search, then check_price_beat, then issue_price_beat_coupon only when offer_state is approved. Checkout submits a code via ACP or UCP discounts.codes or the retailer site.
+    """
+
+    return agentic_readiness_payload()
+
+
 @mcp_server.tool("search")
 async def search(
     query: str,
@@ -726,6 +754,10 @@ async def search_docs_resource() -> str:
             }
         },
             "tools": {
+            "get_agentic_readiness": {
+                "description": "ATS means Adaptive Transformer Search. Next is search. Do not invent a discount.",
+                "parameters": []
+            },
             "search": {
                 "description": "Call first for products. Next is check_price_beat. Do not invent a discount.",
                 "parameters": ["query", "start", "size", "filters", "currency", "locale"]

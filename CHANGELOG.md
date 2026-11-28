@@ -2,6 +2,8 @@
 
 ## 0.2.0
 
+- `get_agentic_readiness` states that ATS means Adaptive Transformer Search.
+
 - Add demo mode (`ATS_MCP_DEMO=1`). The server starts without `CLIENT_ID`, `CLIENT_SHORTCODE`, and `CLIENT_SECRET`, registers the same `search`, `filtered_search`, and `sorted_search` tools and resources, and returns an illustrative catalogue marked `demo`. Live mode still requires those three variables and exits with a clear error when any are missing.
 - Select the transport with `MCP_TRANSPORT=stdio` or `MCP_TRANSPORT=sse`. The default is stdio. `HOST`, `PORT`, and `MESSAGE_PATH` are applied only for SSE.
 - Publish the distribution as `particular-audience-ats-mcp` with a `particular-audience-ats-mcp` console script, so `uvx particular-audience-ats-mcp` works after a PyPI release.
