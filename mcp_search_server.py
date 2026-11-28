@@ -41,6 +41,7 @@ import requests
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 from mcp.server.fastmcp import FastMCP, Context
+from price_beat import register_price_beat_tools
 
 # Import dotenv for environment variable loading
 from dotenv import load_dotenv
@@ -434,7 +435,7 @@ mcp_server = FastMCP(
     name="Adaptive Transformer Search",
     instructions=(
         "Search a product catalog with Particular Audience Adaptive Transformer Search. "
-        "In demo mode (ATS_MCP_DEMO=1) the search tools return canned results and do not call the API."
+        "In demo mode (ATS_MCP_DEMO=1) the search tools and the Price Beat check return canned results and do not call the API. "
     ),
     lifespan=server_lifespan,
     log_level="INFO",
@@ -888,6 +889,9 @@ async def search_examples_resource() -> str:
         }
     }
     return json.dumps(examples, indent=2)
+
+register_price_beat_tools(mcp_server)
+
 
 def main() -> None:
     """Start the server on stdio (default) or SSE.
