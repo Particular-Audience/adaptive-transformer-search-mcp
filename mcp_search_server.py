@@ -9,26 +9,32 @@ The server exposes three main tools:
 - sorted_search: Search with custom sorting options
 
 Usage:
+    particular-audience-ats-mcp
     python mcp_search_server.py
 
 Configuration:
-    Set the following environment variables in a .env file:
-    - AUTH_ENDPOINT: Authentication endpoint 
-    - SEARCH_API_ENDPOINT: Search API endpoint 
-    - CLIENT_ID: Client ID for authentication (required)
-    - CLIENT_SHORTCODE: Client shortcode (required)
-    - CLIENT_SECRET: Client secret for authentication (required)
-    - HOST: Server host (default: 0.0.0.0)
-    - PORT: Server port (default: 3000)
-    - MESSAGE_PATH: Path for MCP messages (default: /mcp/messages/)
+    Live mode reads credentials from the environment (or a .env file in the
+    working directory). Demo mode (ATS_MCP_DEMO=1) starts without credentials
+    and returns canned results.
+
+    - ATS_MCP_DEMO: Set to 1 to start without credentials (canned results)
+    - MCP_TRANSPORT: stdio (default) or sse
+    - AUTH_ENDPOINT: Authentication endpoint (live search)
+    - SEARCH_API_ENDPOINT: Search API endpoint (live search)
+    - CLIENT_ID: Client ID for authentication (required in live mode)
+    - CLIENT_SHORTCODE: Client shortcode (required in live mode)
+    - CLIENT_SECRET: Client secret for authentication (required in live mode)
+    - HOST: SSE bind host (default: 0.0.0.0). Ignored for stdio.
+    - PORT: SSE bind port (default: 3000). Ignored for stdio.
+    - MESSAGE_PATH: SSE message path (default: /mcp/messages/). Ignored for stdio.
 """
 
 import os
+import sys
 import time
 import logging
 import json
-from typing import Dict, Any, List, Optional
-import traceback
+from typing import Dict, Any, List, NoReturn, Optional
 from contextlib import asynccontextmanager
 
 import requests
@@ -42,35 +48,74 @@ from dotenv import load_dotenv
 # Load environment variables from .env file
 load_dotenv()
 
-# Configure logging
+# Logs go to stderr. stdout is reserved for the stdio MCP transport.
 logging.basicConfig(
     level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    handlers=[logging.StreamHandler(sys.stderr)],
 )
 logger = logging.getLogger("mcp_search_server")
 
-# Service configuration from environment variables
+# Service configuration from environment variables.
+# Read at import so a .env loaded above is visible. Live mode checks the
+# credential values in main() and fails there; import itself must succeed so
+# tools can be registered with no secrets (Glama tools/list, demo mode).
 AUTH_ENDPOINT = os.environ.get("AUTH_ENDPOINT")
 SEARCH_API_ENDPOINT = os.environ.get("SEARCH_API_ENDPOINT")
 CLIENT_ID = os.environ.get("CLIENT_ID")
 CLIENT_SHORTCODE = os.environ.get("CLIENT_SHORTCODE")
 CLIENT_SECRET = os.environ.get("CLIENT_SECRET")
 
-# Server configuration from environment variables
-HOST = os.environ.get("HOST", "0.0.0.0")
-PORT = int(os.environ.get("PORT", 3000))
-MESSAGE_PATH = os.environ.get("MESSAGE_PATH", "/mcp/messages/")
+LIVE_REQUIRED_ENV = ("CLIENT_ID", "CLIENT_SHORTCODE", "CLIENT_SECRET")
+DEMO_NOTICE = (
+    "DEMO: canned Adaptive Transformer Search result. "
+    "No Particular Audience API was called. "
+    "Unset ATS_MCP_DEMO and set CLIENT_ID, CLIENT_SHORTCODE, and CLIENT_SECRET for live search."
+)
 
 # Token cache
 token_cache = {}
 
-# Validate required environment variables
-if not CLIENT_ID:
-    raise ValueError("CLIENT_ID environment variable is required")
-if not CLIENT_SHORTCODE:
-    raise ValueError("CLIENT_SHORTCODE environment variable is required")
-if not CLIENT_SECRET:
-    raise ValueError("CLIENT_SECRET environment variable is required")
+
+def demo_mode() -> bool:
+    """True when ATS_MCP_DEMO is 1, true, yes, or on."""
+    return os.environ.get("ATS_MCP_DEMO", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def missing_live_credentials() -> List[str]:
+    return [name for name in LIVE_REQUIRED_ENV if not os.environ.get(name)]
+
+
+def fail(message: str) -> NoReturn:
+    """Log a configuration error and exit. Used before the MCP transport starts."""
+    logger.error(message)
+    raise SystemExit(2)
+
+
+def resolve_transport() -> str:
+    """Return stdio or sse. Empty MCP_TRANSPORT means stdio."""
+    raw = os.environ.get("MCP_TRANSPORT", "stdio")
+    transport = (raw or "stdio").strip().lower() or "stdio"
+    if transport not in {"stdio", "sse"}:
+        fail(f"MCP_TRANSPORT must be 'stdio' or 'sse' (got {raw!r}).")
+    return transport
+
+
+def apply_sse_settings(server: FastMCP) -> tuple[str, int, str]:
+    """Apply HOST, PORT, and MESSAGE_PATH. Called only for the SSE transport."""
+    host = os.environ.get("HOST", "0.0.0.0")
+    raw_port = os.environ.get("PORT", "3000")
+    try:
+        port = int(raw_port)
+    except (TypeError, ValueError):
+        fail(f"PORT must be an integer for SSE (got {raw_port!r}).")
+    if not 0 < port < 65536:
+        fail(f"PORT must be between 1 and 65535 for SSE (got {port}).")
+    message_path = os.environ.get("MESSAGE_PATH", "/mcp/messages/")
+    server.settings.host = host
+    server.settings.port = port
+    server.settings.message_path = message_path
+    return host, port, message_path
 
 # Core models
 class FilterSpec(BaseModel):
@@ -112,11 +157,22 @@ async def get_auth_token(client_id: str = None) -> str:
     Raises:
     - HTTPException: If authentication fails
     """
+    if demo_mode():
+        raise HTTPException(
+            status_code=500,
+            detail="Demo mode does not request auth tokens. Unset ATS_MCP_DEMO for live search.",
+        )
+
     client_id = client_id or CLIENT_ID
     client_secret = CLIENT_SECRET
     
     if not client_id:
         raise HTTPException(status_code=400, detail="Client ID is required")
+    if not AUTH_ENDPOINT:
+        raise HTTPException(
+            status_code=500,
+            detail="AUTH_ENDPOINT environment variable is required for live search",
+        )
     
     current_time = time.time()
     
@@ -161,6 +217,48 @@ async def get_auth_token(client_id: str = None) -> str:
         logger.error(f"Auth token request failed: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to get auth token: {e}")
 
+def _jsonable(value: Any) -> Any:
+    if isinstance(value, BaseModel):
+        dump = getattr(value, "model_dump", None) or value.dict
+        return dump()
+    if isinstance(value, list):
+        return [_jsonable(item) for item in value]
+    return value
+
+
+def _demo_search_response(
+    query: str,
+    start: int,
+    size: int,
+    filters: Optional[List[FilterSpec]],
+    sort_fields: Optional[List[SortSpec]],
+) -> SearchResponse:
+    """One small canned hit, marked demo in the result and in aggregations."""
+    page_size = size if size and size > 0 else 1
+    result = {
+        "demo": True,
+        "notice": DEMO_NOTICE,
+        "sku": "DEMO-1",
+        "title": "Demo product",
+        "query": query,
+        "applied_filters": _jsonable(filters or []),
+        "applied_sort": _jsonable(sort_fields or []),
+    }
+    return SearchResponse(
+        results=[result],
+        pagination=PaginationInfo(
+            current_page=(start // page_size) + 1,
+            total_pages=1,
+            total_results=1,
+            page_size=page_size,
+        ),
+        aggregations={"demo": True, "notice": DEMO_NOTICE},
+        suggestions=["DEMO: canned suggestion"],
+        redirect_url=None,
+        execution_time_ms=0,
+    )
+
+
 # Search API function
 async def perform_search(
     query: str,
@@ -185,6 +283,16 @@ async def perform_search(
     Raises:
     - HTTPException: If search operation fails
     """
+    if demo_mode():
+        logger.info("Demo search for %r (no Particular Audience API call)", query)
+        return _demo_search_response(query, start, size, filters, sort_fields)
+
+    if not SEARCH_API_ENDPOINT:
+        raise HTTPException(
+            status_code=500,
+            detail="SEARCH_API_ENDPOINT environment variable is required for live search",
+        )
+
     logger.info(f"Searching for '{query}' on website {CLIENT_ID}")
     
     # Generate scope dictionary from filters
@@ -296,14 +404,40 @@ async def perform_search(
     # If we exit the loop, all retries failed
     raise HTTPException(status_code=500, detail="Search operation failed after multiple retries due to authentication errors.")
 
-# Create FastMCP server with SSE settings
+@asynccontextmanager
+async def server_lifespan(app: FastMCP):
+    """
+    Lifespan handler for the FastMCP server.
+
+    Live mode pre-fetches a token so a bad auth endpoint shows up in the log.
+    A failed check does not stop the process: tool calls report the error.
+    Demo mode does not contact the network.
+    """
+    logger.info("Server starting up (%s)", "demo" if demo_mode() else "live")
+    if demo_mode():
+        logger.info("Demo mode: skipping auth service check")
+    else:
+        try:
+            await get_auth_token()
+            logger.info("Auth service verified successfully")
+        except Exception as e:
+            logger.error(f"Auth service check failed: {e}")
+
+    yield
+
+    logger.info("Server shutting down")
+
+
+# HOST, PORT, and MESSAGE_PATH are applied in main() only when transport is sse.
+# Passing lifespan here is required: FastMCP copies it during construction.
 mcp_server = FastMCP(
-    name="MCP Search Server",
-    host=HOST,
-    port=PORT,
-    message_path=MESSAGE_PATH,
-    debug=True,
-    log_level="INFO"
+    name="Adaptive Transformer Search",
+    instructions=(
+        "Search a product catalog with Particular Audience Adaptive Transformer Search. "
+        "In demo mode (ATS_MCP_DEMO=1) the search tools return canned results and do not call the API."
+    ),
+    lifespan=server_lifespan,
+    log_level="INFO",
 )
 
 # Register MCP tools
@@ -530,8 +664,10 @@ async def search_docs_resource() -> str:
             ]
         },
         "internal_configuration": {
+            "mode": "demo" if demo_mode() else "live",
             "website_id": CLIENT_ID,
-            "client_shortcode": CLIENT_SHORTCODE
+            "client_shortcode": CLIENT_SHORTCODE,
+            **({"notice": DEMO_NOTICE} if demo_mode() else {}),
         },
         "filter_examples": [
             {
@@ -753,36 +889,41 @@ async def search_examples_resource() -> str:
     }
     return json.dumps(examples, indent=2)
 
-# Add a simple lifespan function to handle server startup
-@asynccontextmanager
-async def server_lifespan(app: FastMCP):
-    """
-    Lifespan handler for the FastMCP server to manage startup and shutdown operations.
-    
-    On startup:
-    - Verifies the authentication service is working
-    - Pre-fetches a token for faster initial requests
-    
-    Parameters:
-    - app: The FastMCP server instance
-    """
-    logger.info("Server starting up")
-    
-    # Pre-fetch a token to verify auth service is working
-    try:
-        await get_auth_token()
-        logger.info("Auth service verified successfully")
-    except Exception as e:
-        logger.error(f"Auth service check failed: {e}")
-    
-    yield  # Server runs
-    
-    logger.info("Server shutting down")
+def main() -> None:
+    """Start the server on stdio (default) or SSE.
 
-# Assign lifespan
-mcp_server.settings.lifespan = server_lifespan
+    Live mode exits here when CLIENT_ID, CLIENT_SHORTCODE, or CLIENT_SECRET
+    is missing. Demo mode (ATS_MCP_DEMO=1) starts without those variables.
+    """
+    transport = resolve_transport()
+    if demo_mode():
+        logger.info(
+            "ATS_MCP_DEMO is set: tools return canned results and credentials are not required."
+        )
+    else:
+        missing = missing_live_credentials()
+        if missing:
+            fail(
+                "Live mode requires "
+                + ", ".join(LIVE_REQUIRED_ENV)
+                + ". Missing: "
+                + ", ".join(missing)
+                + ". Set them, or start demo mode with ATS_MCP_DEMO=1."
+            )
 
-# Main entry point: run via SSE
+    if transport == "sse":
+        host, port, message_path = apply_sse_settings(mcp_server)
+        logger.info(
+            "Starting Adaptive Transformer Search MCP (SSE) on http://%s:%s (message path %s)",
+            host,
+            port,
+            message_path,
+        )
+    else:
+        logger.info("Starting Adaptive Transformer Search MCP on stdio")
+
+    mcp_server.run(transport=transport)
+
+
 if __name__ == "__main__":
-    logger.info(f"Starting MCP Search Server on http://{HOST}:{PORT}")
-    mcp_server.run() 
+    main() 

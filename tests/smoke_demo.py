@@ -1,0 +1,365 @@
+#!/usr/bin/env python3
+"""Prove demo mode starts with no credentials and tools/list returns 3 tools.
+
+Run from a checkout after installing the project (so the console script exists):
+
+    uv sync
+    uv run python tests/smoke_demo.py
+
+Docker build and a demo `docker run` are included when a Docker daemon is available.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+from pathlib import Path
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+ROOT = Path(__file__).resolve().parents[1]
+SERVER_FILE = ROOT / "mcp_search_server.py"
+ENTRY_POINT = "particular-audience-ats-mcp"
+EXPECTED_TOOLS = {"search", "filtered_search", "sorted_search"}
+EXPECTED_RESOURCES = {
+    "resource://search/docs",
+    "resource://search/response-schema",
+    "resource://search/examples",
+}
+LIVE_CREDENTIALS = ("CLIENT_ID", "CLIENT_SHORTCODE", "CLIENT_SECRET")
+
+
+def base_env(**overrides: str) -> dict[str, str]:
+    """Environment for a child server. Parent credentials are not copied."""
+    env: dict[str, str] = {}
+    for key in ("PATH", "HOME", "LANG", "LC_ALL"):
+        value = os.environ.get(key)
+        if value:
+            env[key] = value
+    env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env.update(overrides)
+    return env
+
+
+def assert_packaging() -> None:
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    if project["name"] != "particular-audience-ats-mcp":
+        raise AssertionError(f"distribution name is {project['name']!r}")
+    if project["version"] != "0.2.0":
+        raise AssertionError(f"version is {project['version']!r}")
+    script = project["scripts"].get(ENTRY_POINT)
+    if script != "mcp_search_server:main":
+        raise AssertionError(f"console script is {script!r}")
+
+    glama = json.loads((ROOT / "glama.json").read_text(encoding="utf-8"))
+    if glama.get("maintainers") != ["imonhoque"]:
+        raise AssertionError(f"glama.json maintainers are {glama.get('maintainers')!r}")
+    if glama.get("$schema") != "https://glama.ai/mcp/schemas/server.json":
+        raise AssertionError("glama.json schema does not match the Glama server schema")
+
+
+def require_entry_point() -> str:
+    found = shutil.which(ENTRY_POINT)
+    if not found:
+        raise AssertionError(
+            f"{ENTRY_POINT} is not on PATH. Install the project first (`uv sync`)."
+        )
+    return found
+
+
+def _text(result) -> str:
+    chunks = [block.text for block in result.content if getattr(block, "type", None) == "text"]
+    if not chunks:
+        raise AssertionError(f"tool result had no text content: {result}")
+    return "\n".join(chunks)
+
+
+async def _session_checks(command: str, args: list[str], env: dict[str, str], cwd: str) -> None:
+    params = StdioServerParameters(command=command, args=args, env=env, cwd=cwd)
+    async with stdio_client(params) as (read, write):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            listed = await session.list_tools()
+            names = {tool.name for tool in listed.tools}
+            if names != EXPECTED_TOOLS:
+                raise AssertionError(f"tools/list returned {sorted(names)}")
+
+            resources = await session.list_resources()
+            uris = {str(item.uri) for item in resources.resources}
+            if uris != EXPECTED_RESOURCES:
+                raise AssertionError(f"resources/list returned {sorted(uris)}")
+
+            prompts = await session.list_prompts()
+            if prompts.prompts:
+                raise AssertionError(f"expected no prompts, got {prompts.prompts}")
+
+            checks = [
+                ("search", {"query": "walking shoes", "size": 2}, "walking shoes"),
+                (
+                    "filtered_search",
+                    {
+                        "query": "shirts",
+                        "filters": [{"field": "color", "value": "blue", "operator": "eq"}],
+                    },
+                    "shirts",
+                ),
+                (
+                    "sorted_search",
+                    {
+                        "query": "laptop",
+                        "sort": [{"field": "price", "order": "asc", "type": "number"}],
+                    },
+                    "laptop",
+                ),
+            ]
+            for tool_name, arguments, query in checks:
+                result = await session.call_tool(tool_name, arguments)
+                if result.isError:
+                    raise AssertionError(f"{tool_name} failed in demo mode: {_text(result)}")
+                payload = json.loads(_text(result))
+                if payload.get("aggregations", {}).get("demo") is not True:
+                    raise AssertionError(f"{tool_name} payload is not marked demo: {payload}")
+                notice = payload["aggregations"].get("notice", "")
+                if "DEMO" not in notice or "No Particular Audience API was called" not in notice:
+                    raise AssertionError(f"{tool_name} notice is not clearly demo: {notice!r}")
+                results = payload.get("results") or []
+                if len(results) != 1 or results[0].get("demo") is not True:
+                    raise AssertionError(f"{tool_name} did not return one canned demo hit: {results}")
+                if results[0].get("query") != query:
+                    raise AssertionError(f"{tool_name} did not echo query {query!r}: {results[0]}")
+
+
+async def demo_lists_tools(command: str, args: list[str]) -> None:
+    """ATS_MCP_DEMO=1, no credentials, and a garbage PORT that only SSE would parse."""
+    env = base_env(ATS_MCP_DEMO="1", PORT="not-a-port")
+    for secret in (*LIVE_CREDENTIALS, "AUTH_ENDPOINT", "SEARCH_API_ENDPOINT"):
+        if secret in env:
+            raise AssertionError(f"demo environment unexpectedly contains {secret}")
+    with tempfile.TemporaryDirectory(prefix="ats-mcp-demo-") as cwd:
+        await _session_checks(command, args, env, cwd)
+
+
+async def live_without_credentials_exits(command: str, args: list[str]) -> None:
+    env = base_env()
+    env.pop("ATS_MCP_DEMO", None)
+    with tempfile.TemporaryDirectory(prefix="ats-mcp-live-") as cwd:
+        proc = subprocess.run(
+            [command, *args],
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+    if proc.returncode == 0:
+        raise AssertionError(
+            "live mode exited 0 with no credentials.\n"
+            f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        )
+    combined = proc.stderr + proc.stdout
+    for name in (*LIVE_CREDENTIALS, "ATS_MCP_DEMO"):
+        if name not in combined:
+            raise AssertionError(
+                f"live-mode error did not mention {name}.\nstderr:\n{proc.stderr}"
+            )
+
+
+async def live_mode_does_not_return_demo(command: str, args: list[str]) -> None:
+    """Dummy credentials must take the live path and fail the API call, not the canned path."""
+    env = base_env(
+        CLIENT_ID="smoke-client",
+        CLIENT_SHORTCODE="smoke",
+        CLIENT_SECRET="smoke-secret",
+        AUTH_ENDPOINT="http://127.0.0.1:9/oauth/token",
+        SEARCH_API_ENDPOINT="http://127.0.0.1:9/search",
+    )
+    with tempfile.TemporaryDirectory(prefix="ats-mcp-live-call-") as cwd:
+        params = StdioServerParameters(command=command, args=args, env=env, cwd=cwd)
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                listed = await session.list_tools()
+                names = {tool.name for tool in listed.tools}
+                if names != EXPECTED_TOOLS:
+                    raise AssertionError(f"live tools/list returned {sorted(names)}")
+                result = await session.call_tool("search", {"query": "shoes"})
+                if not result.isError:
+                    body = _text(result)
+                    if '"demo": true' in body.lower() or '"demo":true' in body.lower():
+                        raise AssertionError(f"live mode returned a demo payload: {body}")
+                    raise AssertionError(f"live mode returned a successful payload: {body}")
+
+
+def invalid_transport_exits(command: str, args: list[str]) -> None:
+    env = base_env(ATS_MCP_DEMO="1", MCP_TRANSPORT="websocket")
+    with tempfile.TemporaryDirectory(prefix="ats-mcp-transport-") as cwd:
+        proc = subprocess.run(
+            [command, *args],
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+    if proc.returncode == 0 or "MCP_TRANSPORT" not in proc.stderr:
+        raise AssertionError(
+            f"invalid transport did not fail clearly (code {proc.returncode}).\n{proc.stderr}"
+        )
+
+
+def sse_demo_listens_and_bad_port_fails(command: str, args: list[str]) -> None:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+
+    env = base_env(
+        ATS_MCP_DEMO="1",
+        MCP_TRANSPORT="sse",
+        HOST="127.0.0.1",
+        PORT=str(port),
+    )
+    with tempfile.TemporaryDirectory(prefix="ats-mcp-sse-") as cwd:
+        proc = subprocess.Popen(
+            [command, *args],
+            cwd=cwd,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                if proc.poll() is not None:
+                    err = proc.stderr.read() if proc.stderr else ""
+                    raise AssertionError(f"SSE demo process exited early ({proc.returncode}): {err}")
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=0.3):
+                        break
+                except OSError:
+                    time.sleep(0.2)
+            else:
+                raise AssertionError(f"SSE demo did not listen on 127.0.0.1:{port}")
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=10)
+
+    bad = base_env(ATS_MCP_DEMO="1", MCP_TRANSPORT="sse", PORT="not-a-port")
+    with tempfile.TemporaryDirectory(prefix="ats-mcp-sse-port-") as cwd:
+        proc = subprocess.run(
+            [command, *args],
+            cwd=cwd,
+            env=bad,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+    if proc.returncode == 0 or "PORT" not in proc.stderr:
+        raise AssertionError(
+            f"SSE did not reject a non-integer PORT (code {proc.returncode}).\n{proc.stderr}"
+        )
+
+
+def docker_demo() -> None:
+    if shutil.which("docker") is None:
+        print("docker binary not found; skipped image build")
+        return
+    info = subprocess.run(
+        ["docker", "info"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    if info.returncode != 0:
+        print("docker daemon not available; skipped image build")
+        return
+
+    image = "particular-audience-ats-mcp:smoke"
+    print("docker build (no secrets in the build)...")
+    subprocess.run(
+        ["docker", "build", "-t", image, str(ROOT)],
+        cwd=ROOT,
+        check=True,
+    )
+    identity = subprocess.run(
+        ["docker", "run", "--rm", "--entrypoint", "id", image],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    if "uid=10001" not in identity.stdout:
+        raise AssertionError(f"container is not running as uid 10001: {identity.stdout!r}")
+
+    print("docker run demo tools/list...")
+    docker_env = base_env()
+    if os.environ.get("DOCKER_HOST"):
+        docker_env["DOCKER_HOST"] = os.environ["DOCKER_HOST"]
+    with tempfile.TemporaryDirectory(prefix="ats-mcp-docker-") as cwd:
+        asyncio.run(
+            _session_checks(
+                "docker",
+                [
+                    "run",
+                    "-i",
+                    "--rm",
+                    "-e",
+                    "ATS_MCP_DEMO=1",
+                    "-e",
+                    "PORT=not-a-port",
+                    image,
+                ],
+                docker_env,
+                cwd,
+            )
+        )
+    print("docker demo run ok")
+
+
+def main() -> None:
+    assert_packaging()
+    entry = require_entry_point()
+    commands = [
+        ("console script", entry, []),
+        ("module file", sys.executable, [str(SERVER_FILE)]),
+    ]
+    for label, command, args in commands:
+        print(f"demo tools/list via {label}...")
+        asyncio.run(demo_lists_tools(command, args))
+        print(f"live mode without credentials via {label}...")
+        asyncio.run(live_without_credentials_exits(command, args))
+        print(f"live mode does not return canned results via {label}...")
+        asyncio.run(live_mode_does_not_return_demo(command, args))
+        print(f"transport and SSE checks via {label}...")
+        invalid_transport_exits(command, args)
+        sse_demo_listens_and_bad_port_fails(command, args)
+    docker_demo()
+    print("smoke ok: demo mode listed search, filtered_search, and sorted_search with no credentials")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except subprocess.TimeoutExpired as exc:
+        print(f"timed out: {exc}", file=sys.stderr)
+        sys.exit(1)
+    except AssertionError as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        sys.exit(1)
