@@ -1,71 +1,17 @@
-# Version control
 .git
-.gitignore
-.gitattributes
-
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-*.so
-.Python
-env/
-build/
-develop-eggs/
-dist/
-downloads/
-eggs/
-.eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-*.egg-info/
-.installed.cfg
-*.egg
-
-# Environment files
-.env
+.github
 .venv
-venv/
-ENV/
-
-# UV specific
-.uv/
-.venv/
-.uv.toml
-
-# IDE files
-.idea/
-.vscode/
-*.swp
-*.swo
-
-# Logs
+.uv
+uv.lock
+.env
+**/__pycache__
+*.py[cod]
+*.egg-info
+dist
+build
+tests
+.cursor
+.specstory
 *.log
-logs/
-
-# Docker
-.docker/
 Dockerfile
 docker-compose*.yml
-
-# Documentation
-README.md
-CONTRIBUTING.md
-LICENSE
-docs/
-
-# Local development
-.DS_Store
-.specstory/
-
-# Test files
-**/test/
-**/tests/
-**/testing/
-test*.py
-
-# Example files
-!example_*.py 

@@ -61,191 +61,211 @@ When you use this MCP server, you get access to all Adaptive Transformer Search 
 
 This MCP server enables seamless integration of ATS into your existing LLM-powered chat agents and discovery experiences. By connecting this server to your onsite AI assistant, customers can now search your product catalog using natural language through chat interfaces. The AI can understand complex queries like "show me comfortable shoes for walking that are under $100" and return relevant results, even if the customer doesn't use exact product names or categories. This creates a more intuitive, conversational shopping experience that feels natural to customers while driving higher conversion rates.
 
-## Prerequisites
+## Install
 
-- Python 3.11 or higher
-- [UV](https://github.com/astral-sh/uv) package manager
-- Docker (optional, for containerized deployment)
+This server is a Python package named `particular-audience-ats-mcp`. Install it with [uv](https://docs.astral.sh/uv/). `uvx` runs the console script without a clone. This is Python, so `npx` does not apply.
 
-## Configuration
+Python 3.11 or newer is required. The default transport is stdio: the process speaks MCP on stdin and stdout, and logs go to stderr.
 
-Create a `.env` file with the following content (or set environment variables directly):
+### Demo
 
-```
-# Authentication settings
-AUTH_ENDPOINT=AUTHENTICATION_ENDPOINT
-SEARCH_API_ENDPOINT=SEARCH_ENDPOINT
-CLIENT_ID=your_client_id_here
-CLIENT_SHORTCODE=your_client_shortcode_here
-CLIENT_SECRET=your_client_secret_here
-
-# Server settings
-HOST=0.0.0.0
-PORT=3000
-MESSAGE_PATH=/mcp/messages/
-```
-
-## Deployment Options
-
-### Option 1: Direct UV Run
-
-Run directly with UV (assuming UV is pre-installed):
+No credentials. Search tools return one canned product marked `demo` and do not call the Particular Audience API.
 
 ```bash
-# Simple run
-uv run mcp_search_server.py
-
-# Or with inline environment variables
-AUTH_ENDPOINT=AUTHENTICATION_ENDPOINT \
-SEARCH_API_ENDPOINT=SEARCH_ENDPOINT \
-CLIENT_ID=your_id \
-CLIENT_SHORTCODE=your_code \
-CLIENT_SECRET=your_secret \
-uv run mcp_search_server.py
+ATS_MCP_DEMO=1 uvx particular-audience-ats-mcp
 ```
 
-### Option 2: Docker Deployment
-
-Build and run using Docker:
+From a checkout of this repository, before the package is on PyPI:
 
 ```bash
-# Build
-docker build -t mcp-search-server .
-
-# Run with env file
-docker run -p 3000:3000 --env-file .env mcp-search-server
-
-# Or run with inline environment variables
-docker run -p 3000:3000 \
-  -e AUTH_ENDPOINT=AUTHENTICATION_ENDPOINT \
-  -e SEARCH_API_ENDPOINT=SEARCH_ENDPOINT \
-  -e CLIENT_ID=your_id \
-  -e CLIENT_SHORTCODE=your_code \
-  -e CLIENT_SECRET=your_secret \
-  mcp-search-server
+ATS_MCP_DEMO=1 uv run particular-audience-ats-mcp
 ```
 
-## MCP Client Configuration
+### Live
 
-You can configure AI assistants like Claude Desktop or VS Code Copilot to use this MCP Search Server.
+`uvx` works once version 0.2.0 or newer is on PyPI. Live mode is the default, with `ATS_MCP_DEMO` unset. The process exits with an error if `CLIENT_ID`, `CLIENT_SHORTCODE`, or `CLIENT_SECRET` is missing.
 
-### Integration with Claude Desktop
+```bash
+CLIENT_ID="your_client_id" CLIENT_SHORTCODE="your_client_shortcode" CLIENT_SECRET="your_client_secret" AUTH_ENDPOINT="https://your-auth-endpoint.example.com" SEARCH_API_ENDPOINT="https://your-search-api.example.com" uvx particular-audience-ats-mcp
+```
 
-To configure Claude Desktop:
+### Docker
 
-1. Specify your API credentials
-2. Retrieve your `uv` command full path (e.g. `which uv`)
-3. Edit the Claude Desktop configuration file (location varies by OS:
-   - macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`
-   - Windows: `%APPDATA%\Claude\claude_desktop_config.json`
-   - Linux: `~/.config/Claude/claude_desktop_config.json`)
+The image runs as uid 10001, builds with no secrets, and defaults to stdio. Pass `-i` so the client can write to the server's stdin. After the `v0.2.0` image is published:
 
-#### Local UV Configuration
+```bash
+docker run -i --rm -e ATS_MCP_DEMO=1 ghcr.io/particular-audience/adaptive-transformer-search-mcp:0.2.0
+```
+
+From this repository:
+
+```bash
+docker build -t particular-audience-ats-mcp . && docker run -i --rm -e ATS_MCP_DEMO=1 particular-audience-ats-mcp
+```
+
+Live container, stdio:
+
+```bash
+docker run -i --rm --env-file .env ghcr.io/particular-audience/adaptive-transformer-search-mcp:0.2.0
+```
+
+SSE is optional. `HOST`, `PORT`, and `MESSAGE_PATH` are read only when `MCP_TRANSPORT=sse`.
+
+```bash
+docker run --rm -p 3000:3000 -e MCP_TRANSPORT=sse -e ATS_MCP_DEMO=1 -e PORT=3000 ghcr.io/particular-audience/adaptive-transformer-search-mcp:0.2.0
+```
+
+A stdio Docker client entry (Claude Desktop, Cursor, or any client that uses `mcpServers`):
 
 ```json
 {
   "mcpServers": {
-    "uv-search-server": {
-      "command": "/path/to/your/uv",
-      "args": [
-        "--directory",
-        "/path/to/your/project/directory",
-        "run",
-        "mcp_search_server.py"
-      ],
-      "env": {
-        "AUTH_ENDPOINT": "AUTHENTICATION_ENDPOINT",
-        "SEARCH_API_ENDPOINT": "SEARCH_ENDPOINT",
-        "CLIENT_ID": "your_client_id",
-        "CLIENT_SHORTCODE": "your_client_shortcode",
-        "CLIENT_SECRET": "your_client_secret",
-        "PYTHONUNBUFFERED": "1"
-      }
-    }
-  }
-}
-```
-
-#### Docker Configuration
-
-```json
-{
-  "mcpServers": {
-    "uv-search-server": {
+    "adaptive-transformer-search": {
       "command": "docker",
       "args": [
-        "run",
-        "--rm",
-        "--name",
-        "mcp-search-server",
-        "-p",
-        "3000:3000",
-        "-i",
-        "-e", "AUTH_ENDPOINT",
-        "-e", "SEARCH_API_ENDPOINT",
+        "run", "-i", "--rm",
+        "-e", "MCP_TRANSPORT",
         "-e", "CLIENT_ID",
         "-e", "CLIENT_SHORTCODE",
         "-e", "CLIENT_SECRET",
-        "-e", "PYTHONUNBUFFERED",
-        "mcp-search-server"
+        "-e", "AUTH_ENDPOINT",
+        "-e", "SEARCH_API_ENDPOINT",
+        "ghcr.io/particular-audience/adaptive-transformer-search-mcp:0.2.0"
       ],
       "env": {
-        "AUTH_ENDPOINT": "AUTHENTICATION_ENDPOINT",
-        "SEARCH_API_ENDPOINT": "SEARCH_ENDPOINT",
+        "MCP_TRANSPORT": "stdio",
         "CLIENT_ID": "your_client_id",
         "CLIENT_SHORTCODE": "your_client_shortcode",
         "CLIENT_SECRET": "your_client_secret",
-        "PYTHONUNBUFFERED": "1"
+        "AUTH_ENDPOINT": "https://your-auth-endpoint.example.com",
+        "SEARCH_API_ENDPOINT": "https://your-search-api.example.com"
       }
     }
   }
 }
 ```
 
-### Integration with VS Code
+### Claude Desktop
 
-For VS Code integration:
+Config file:
 
-1. Enable agent mode tools in your `settings.json`:
-   ```json
-   {
-     "chat.agent.enabled": true
-   }
-   ```
+- macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`
+- Windows: `%APPDATA%\Claude\claude_desktop_config.json`
+- Linux: `~/.config/Claude/claude_desktop_config.json`
 
-2. Configure the Search Server in your `.vscode/mcp.json` or in VS Code's `settings.json`:
-   ```json
-   // Example .vscode/mcp.json
-   {
-     "servers": {
-       "uv-search-server": {
-         "type": "stdio",
-         "command": "/path/to/your/uv",
-         "args": [
-           "--directory",
-           "/path/to/your/project/directory",
-           "run",
-           "mcp_search_server.py"
-         ],
-         "env": {
-           "AUTH_ENDPOINT": "AUTHENTICATION_ENDPOINT",
-           "SEARCH_API_ENDPOINT": "SEARCH_ENDPOINT",
-           "CLIENT_ID": "your_client_id",
-           "CLIENT_SHORTCODE": "your_client_shortcode",
-           "CLIENT_SECRET": "your_client_secret",
-           "PYTHONUNBUFFERED": "1"
-         }
-       }
-     }
-   }
-   ```
-
-### Troubleshooting
-
-For Claude Desktop, you can check logs with:
-```bash
-tail -f ~/Library/Logs/Claude/mcp-server-uv-search-server.log
+```json
+{
+  "mcpServers": {
+    "adaptive-transformer-search": {
+      "command": "uvx",
+      "args": ["particular-audience-ats-mcp"],
+      "env": {
+        "MCP_TRANSPORT": "stdio",
+        "CLIENT_ID": "your_client_id",
+        "CLIENT_SHORTCODE": "your_client_shortcode",
+        "CLIENT_SECRET": "your_client_secret",
+        "AUTH_ENDPOINT": "https://your-auth-endpoint.example.com",
+        "SEARCH_API_ENDPOINT": "https://your-search-api.example.com"
+      }
+    }
+  }
+}
 ```
+
+For a demo with no credentials, set `"ATS_MCP_DEMO": "1"` and omit the five live variables. Quit and relaunch Claude Desktop after saving. Logs: `~/Library/Logs/Claude/mcp-server-adaptive-transformer-search.log`.
+
+### Cursor
+
+`~/.cursor/mcp.json` (or `.cursor/mcp.json` in a project):
+
+```json
+{
+  "mcpServers": {
+    "adaptive-transformer-search": {
+      "command": "uvx",
+      "args": ["particular-audience-ats-mcp"],
+      "env": {
+        "MCP_TRANSPORT": "stdio",
+        "CLIENT_ID": "your_client_id",
+        "CLIENT_SHORTCODE": "your_client_shortcode",
+        "CLIENT_SECRET": "your_client_secret",
+        "AUTH_ENDPOINT": "https://your-auth-endpoint.example.com",
+        "SEARCH_API_ENDPOINT": "https://your-search-api.example.com"
+      }
+    }
+  }
+}
+```
+
+### VS Code
+
+`.vscode/mcp.json`:
+
+```json
+{
+  "servers": {
+    "adaptive-transformer-search": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": ["particular-audience-ats-mcp"],
+      "env": {
+        "MCP_TRANSPORT": "stdio",
+        "CLIENT_ID": "your_client_id",
+        "CLIENT_SHORTCODE": "your_client_shortcode",
+        "CLIENT_SECRET": "your_client_secret",
+        "AUTH_ENDPOINT": "https://your-auth-endpoint.example.com",
+        "SEARCH_API_ENDPOINT": "https://your-search-api.example.com"
+      }
+    }
+  }
+}
+```
+
+### Environment variables
+
+| Variable | When | Default | Purpose |
+| --- | --- | --- | --- |
+| `ATS_MCP_DEMO` | optional | unset | `1`, `true`, `yes`, or `on` starts without credentials and returns canned results marked demo. Any other value is live mode. |
+| `MCP_TRANSPORT` | optional | `stdio` | `stdio` or `sse`. |
+| `CLIENT_ID` | live | | Particular Audience client / website id. |
+| `CLIENT_SHORTCODE` | live | | Client shortcode sent with each search. |
+| `CLIENT_SECRET` | live | | Client secret for the token request. |
+| `AUTH_ENDPOINT` | live search | | Token endpoint. |
+| `SEARCH_API_ENDPOINT` | live search | | Search endpoint. |
+| `HOST` | SSE only | `0.0.0.0` | Bind address. |
+| `PORT` | SSE only | `3000` | Bind port. |
+| `MESSAGE_PATH` | SSE only | `/mcp/messages/` | Path for SSE POST messages. |
+
+A `.env` file in the working directory is loaded when present. See `env.sample`.
+
+### Glama
+
+The listing is [Adaptive Transformer Search on Glama](https://glama.ai/mcp/servers/Particular-Audience/adaptive-transformer-search-mcp). `glama.json` names the GitHub maintainer who can claim it (`imonhoque`).
+
+Glama builds the server and runs `initialize`, `tools/list`, `resources/list`, and `prompts/list` with no real secrets. Set `ATS_MCP_DEMO=1` in the [Dockerfile admin](https://glama.ai/mcp/servers/Particular-Audience/adaptive-transformer-search-mcp/admin/dockerfile) environment so that check can start the process. Keep `MCP_TRANSPORT` at `stdio` (the default). Do not put live credentials in the build. After the build test passes, use Make Release on Glama. That release is separate from the git tag below.
+
+If the admin form asks for build steps instead of this repository's Dockerfile, use `pip install .` and command `particular-audience-ats-mcp`, with `ATS_MCP_DEMO=1`.
+
+### Releasing
+
+Publishing is manual. Nothing in this repo is published by a pull request. On a tag named `v` plus the `pyproject.toml` version (for this release, `v0.2.0`), `.github/workflows/release.yml` does two things, both without committed secrets:
+
+- Pushes `ghcr.io/particular-audience/adaptive-transformer-search-mcp:<version>` and `:latest` using `GITHUB_TOKEN`.
+- Builds the sdist and wheel with `uv build` and uploads them to PyPI with [trusted publishing](https://docs.pypi.org/trusted-publishers/) (OIDC). The PyPI project name is `particular-audience-ats-mcp`.
+
+Repo settings required before the first tag:
+
+1. GitHub → Settings → Environments → create an environment named `pypi`. Do not add secrets. The release job's `environment: pypi` must match the PyPI publisher.
+2. PyPI → Account settings → Publishing → add a pending publisher for a project that does not exist yet:
+   - PyPI project name: `particular-audience-ats-mcp`
+   - Owner: `particular-audience`
+   - Repository name: `adaptive-transformer-search-mcp`
+   - Workflow name: `release.yml`
+   - Environment name: `pypi`
+3. GitHub Actions must be allowed to create packages. If the organization sets workflow permissions to read-only, switch this repository (Settings → Actions → General → Workflow permissions) to read and write, so the job's `packages: write` grant is honored. No personal access token is stored in the repo.
+4. After the first image push, open the `adaptive-transformer-search-mcp` package on ghcr.io and set the visibility to public if `docker pull` should work without a login.
+
+Then push the tag `v0.2.0`. The workflow rejects a tag that does not match `project.version`.
 
 ## License
 
