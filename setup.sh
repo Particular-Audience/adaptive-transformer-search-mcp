@@ -29,22 +29,13 @@ source .venv/bin/activate
 # Install dependencies directly from project configuration
 uv pip install -e .
 
-# Create an empty .env file if it doesn't exist
+# Create a .env file from the sample if it doesn't exist
 if [ ! -f .env ]; then
-    echo "Creating empty .env file..."
-    touch .env
-    echo "# Authentication settings
-AUTH_ENDPOINT=https://your-auth-endpoint.example.com
-SEARCH_API_ENDPOINT=https://your-search-api.example.com
-CLIENT_ID=your_client_id_here
-CLIENT_SHORTCODE=your_client_shortcode_here
-CLIENT_SECRET=your_client_secret_here
-
-# Server settings
-HOST=0.0.0.0
-PORT=3000
-MESSAGE_PATH=/mcp/messages/" > .env
-    echo "IMPORTANT: Please edit the .env file with your actual credentials before running the server."
+    echo "Creating .env from env.sample..."
+    cp env.sample .env
+    echo "IMPORTANT: Edit .env with live credentials, or run with ATS_MCP_DEMO=1."
 fi
 
-echo "Setup complete! Run the server with: uv run mcp_search_server.py" 
+echo "Setup complete."
+echo "Demo (no credentials): ATS_MCP_DEMO=1 uv run particular-audience-ats-mcp"
+echo "Live:                  uv run particular-audience-ats-mcp" 
