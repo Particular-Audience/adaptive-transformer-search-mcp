@@ -82,12 +82,12 @@ class PriceBeatCheck(BaseModel):
     sku: Optional[str] = None
     requested_sku: Optional[str] = None
     retailer: str
-    list_price: Optional[str] = None
-    offer_price: Optional[str] = None
+    price: Optional[str] = None
+    bestPrice: Optional[str] = None
+    discountedPrice: Optional[str] = None
     discount_amount: Optional[str] = None
     amount_units: Optional[str] = None
     currency: Optional[str] = None
-    competitor_best_price: Optional[str] = None
     scope: Optional[str] = None
     expires_at: Optional[str] = None
     coupon_eligible: bool = False
@@ -106,7 +106,9 @@ class PriceBeatCoupon(BaseModel):
     """A preloaded code from the PA coupon service, or a refusal. Never an invented code."""
 
     issued: bool
-    code: Optional[str] = None
+    code: Optional[int] = None
+    payload: Optional[str] = None
+    type: Optional[int] = None
     amount: Optional[str] = None
     amount_units: Optional[str] = None
     currency: Optional[str] = None
@@ -120,8 +122,6 @@ class PriceBeatCoupon(BaseModel):
     submit_via: list[str] = Field(default_factory=lambda: list(_SUBMIT_VIA))
     agent_redeems: bool = False
     merchant_of_record: str = "retailer"
-    api_status: Optional[int] = None
-    api_type: Optional[int] = None
 
 
 class PriceBeatAuth(Protocol):
@@ -199,13 +199,9 @@ class PriceBeatSettings:
         return self.live_block_reason() is None
 
     def coupons_enabled(self) -> bool:
-        """Coupon retrieval is off by default and, live, requires an authenticated context."""
+        """Off unless PRICE_BEAT_ENABLE_COUPONS is set. The documented coupon GET has no auth header."""
 
-        if not self.coupons or not self.check_enabled():
-            return False
-        if self.demo:
-            return True
-        return self.auth_mode in {"headers", "bearer"} and self.live_block_reason() is None
+        return self.coupons and self.check_enabled()
 
 
 def _truthy(value: Optional[str]) -> bool:
@@ -438,12 +434,12 @@ def interpret_price_beat(
             sku=backend_sku,
             requested_sku=requested,
             retailer=retailer,
-            list_price=format_amount(list_price) if list_price is not None else None,
-            offer_price=format_amount(offer_price) if offer_price is not None else None,
+            price=format_amount(list_price) if list_price is not None else None,
+            discountedPrice=format_amount(offer_price) if offer_price is not None else None,
             discount_amount=None,
             amount_units=None,
             currency=currency,
-            competitor_best_price=format_amount(competitor) if competitor is not None else None,
+            bestPrice=format_amount(competitor) if competitor is not None else None,
             scope=None,
             expires_at=expires_at,
             coupon_eligible=False,
@@ -566,12 +562,12 @@ def interpret_price_beat(
         sku=backend_sku,
         requested_sku=requested,
         retailer=retailer,
-        list_price=format_amount(list_price),
-        offer_price=format_amount(offer_price),
+        price=format_amount(list_price),
+        discountedPrice=format_amount(offer_price),
         discount_amount=format_amount(discount),
         amount_units=_UNCONFIRMED_UNITS,
         currency=currency,
-        competitor_best_price=format_amount(competitor) if competitor is not None else None,
+        bestPrice=format_amount(competitor) if competitor is not None else None,
         scope="product_url",
         expires_at=expires_at,
         coupon_eligible=True,
@@ -765,6 +761,7 @@ def _coupon_refusal(
     return PriceBeatCoupon(
         issued=False,
         code=None,
+        payload=None,
         amount=None,
         amount_units=None,
         currency=None,
@@ -795,6 +792,7 @@ def interpret_coupon(*, http_status: int, body: Any, offer: PriceBeatCheck, tran
         return PriceBeatCoupon(
             issued=False,
             code=None,
+            payload=None,
             amount=None,
             amount_units=None,
             currency=offer.currency,
@@ -836,7 +834,9 @@ def interpret_coupon(*, http_status: int, body: Any, offer: PriceBeatCheck, tran
     binding.expires_at = expires_at
     return PriceBeatCoupon(
         issued=True,
-        code=payload.strip(),
+        code=0,
+        payload=payload.strip(),
+        type=api_type,
         amount=offer.discount_amount,
         amount_units=_UNCONFIRMED_UNITS,
         currency=offer.currency,
@@ -847,12 +847,11 @@ def interpret_coupon(*, http_status: int, body: Any, offer: PriceBeatCheck, tran
         application_state="not_applied",
         rationale=(
             "Retrieved a preloaded code from the PA coupon service. "
-            "Particular Audience provisions that code into the retailer promo engine. "
+            "The documented response field payload is that code. "
+            "Particular Audience provisions it into the retailer promo engine. "
             + NOT_APPLIED_NOTE
         ),
         submit_via=list(_SUBMIT_VIA),
-        api_status=0,
-        api_type=api_type,
     )
 
 
@@ -931,8 +930,8 @@ def run_check(
 def register_price_beat_tools(mcp: Any, settings: Optional[PriceBeatSettings] = None) -> list[str]:
     """Register the check when demo mode or live config allows it.
 
-    The coupon tool stays off unless PRICE_BEAT_ENABLE_COUPONS is on. Live coupon
-    retrieval also requires header or bearer auth. Search tools are not touched.
+    The coupon tool stays off unless PRICE_BEAT_ENABLE_COUPONS is on.
+    The documented coupon request has no auth header. Search tools are not touched.
     """
 
     try:
@@ -962,23 +961,19 @@ def register_price_beat_tools(mcp: Any, settings: Optional[PriceBeatSettings] = 
             current_price: Optional[float] = None,
             sku: Optional[str] = None,
         ) -> PriceBeatCheck:
-            """Relay DiscoveryOS's approved Price Beat offer, or an explicit no-offer.
+            """Relay the Price Beat API: price, bestPrice and discountedPrice, or no offer.
 
-            Returns list price, offer price, discount, currency when present, product URL,
-            backend SKU when present, and expiry when present. Competitor price is metadata
-            and does not approve or reject the offer. This tool does not assign or apply a coupon.
+            price is the recorded feed price. bestPrice is the cheapest competitor price.
+            discountedPrice is the price from the retailer's rules. offer_state is approved
+            when discountedPrice is below price, otherwise no_offer. This tool does not
+            calculate a new price, choose competitors, or apply a coupon.
             """
 
             return run_check(resolved, relay, product_url, current_price, sku)
 
         names.append("check_price_beat")
 
-        if resolved.coupons and not resolved.coupons_enabled():
-            logger.warning(
-                "PRICE_BEAT_ENABLE_COUPONS is on, but live coupon retrieval requires "
-                "PRICE_BEAT_AUTH=headers or bearer. The coupon tool was not registered."
-            )
-        elif resolved.coupons_enabled():
+        if resolved.coupons_enabled():
 
             @mcp.tool("issue_price_beat_coupon")
             async def issue_price_beat_coupon(
@@ -986,14 +981,14 @@ def register_price_beat_tools(mcp: Any, settings: Optional[PriceBeatSettings] = 
                 customer_id: str,
                 sku: Optional[str] = None,
             ) -> PriceBeatCoupon:
-                """Retrieve the preloaded PA coupon for an approved offer. Financial write.
+                """Retrieve the preloaded coupon for an approved offer. Financial write.
 
-                Off unless PRICE_BEAT_ENABLE_COUPONS is set. Does not invent a code.
-                Requires an approved offer for this URL from check_price_beat. A no-offer
-                result retrieves nothing. The returned code is submitted, not applied:
-                the retailer checkout confirms it via discounts.applied or its promo engine.
-                customer_id is the coupon API's c parameter. There is no mark-as-used call
-                and no co-funding calculation.
+                Calls GET /b2b/coupon. The documented response puts the coupon string in
+                payload and the status in code (0 on success). Off unless
+                PRICE_BEAT_ENABLE_COUPONS is set. Does not invent a code. A no_offer
+                result retrieves nothing. The code is for the retailer's coupon field.
+                Checkout applies it. This tool does not mark the coupon used.
+                customer_id is the documented c parameter.
                 """
 
                 return issue_coupon(resolved, relay, product_url, customer_id, sku)

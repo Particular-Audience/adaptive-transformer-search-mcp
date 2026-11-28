@@ -243,36 +243,49 @@ For a demo with no credentials, set `"ATS_MCP_DEMO": "1"` and omit the five live
 | `PRICE_BEAT_CLIENT_SECRET` | `headers` auth | | Price Beat client secret. Not `CLIENT_SECRET`. |
 | `PRICE_BEAT_BEARER_TOKEN` | `bearer` auth | | Pre-issued token. This server does not mint one. |
 | `PRICE_BEAT_MODE` | optional | `standard` | `affirm_only` suppresses every discount, including a self-discount. |
-| `PRICE_BEAT_ENABLE_COUPONS` | optional | off | Register `issue_price_beat_coupon`. Financial write. Live use also needs `headers` or `bearer` auth. |
+| `PRICE_BEAT_ENABLE_COUPONS` | optional | off | Register `issue_price_beat_coupon`. Financial write. The documented coupon GET has no auth header. |
 
 A `.env` file in the working directory is loaded when present. See `env.sample`.
 
 ## Price Beat
 
-This server is a thin adapter. DiscoveryOS approves the offer, including which competitors count, self-discounts, and SKU or basket caps. `check_price_beat` relays that result. It does not decide beat, match, or affirm from the prices, and it does not apply those caps itself.
+DiscoveryOS, not this server, applies the retailer's pricing rules. `check_price_beat` calls the documented Price Beat endpoint and returns either an approved offer or no offer. It does not choose competitors, calculate a new price, or change checkout. Implementation is scoped with each retailer. There is no public endpoint in this server that changes prices.
 
-The public Price Beat call is `GET /price-beat?retailer=&url=`. The published sample is `{"price": 1795, "bestPrice": 1616, "discountedPrice": 1615}` with no currency field. `price` is the list price and `discountedPrice` is the offer price. `bestPrice` is competitor metadata only. A lower offer stays available when it does not beat or match `bestPrice`. An explicit no-offer, including a non-200 response, an HTTP 200 error body, a negative amount, or a list price that does not match `current_price`, produces no coupon.
+Documented request: `GET /price-beat?retailer=CLIENT_SHORTCODE&url=PRODUCT_PAGE_URL`.
 
-The public coupon call is `GET /b2b/coupon?d=&client=&c=`. The published success sample is `{"code": 0, "payload": "COUPON_CODE", "type": 1}`. `payload` is the code. `code` is the status. Those pages do not show auth headers. `PRICE_BEAT_AUTH=headers` sends `x-client-id` and `x-client-secret`, and `PRICE_BEAT_AUTH=bearer` sends a token you already have. This server does not mint an `api:pbg` JWT. Search credentials are never sent. Live coupon retrieval stays off unless `PRICE_BEAT_ENABLE_COUPONS=1` and auth is `headers` or `bearer`.
+Documented response:
 
-### How a code reaches checkout
+```json
+{"price": 1795, "bestPrice": 1616, "discountedPrice": 1615}
+```
 
-1. Particular Audience provisions Price Beat codes into the retailer's promo engine, through the retailer's coupon API or a bulk upload of pre-generated codes. The retailer already recognises those codes. This MCP server does not upload the batch and does not create the promo rule.
-2. `check_price_beat` returns `offer_state` `approved` or `no_offer`, with list price, offer price, discount, currency when the response includes it, scope `product_url`, backend SKU when the response includes it, and expiry when the response includes a timestamp.
-3. `issue_price_beat_coupon` calls the existing coupon service and returns that preloaded code for the approved offer. It does not invent a code. A no-offer result retrieves nothing. A capped discount that does not beat a competitor still can. `customer_id` is sent as `c`. The discount from the approved offer is sent as `d`, in the same unconfirmed units as the price-beat numbers. The published sample's difference is `1795 - 1615 = 180`.
-4. The agent submits the code as `discounts.codes` on an [ACP](https://www.agenticcommerce.dev/docs/concepts/extensions) or [UCP](https://ucp.dev/2026-08-25/specification/shopping/extensions/discount/) checkout, or in the retailer's own checkout. That submission is not the applied discount. The retailer applies it and confirms the result in `discounts.applied` or its promo engine. The agent does not redeem the code.
+`price` is the recorded feed price. If the displayed price does not match it, Price Beat is disengaged. `bestPrice` is the cheapest competitor price. `discountedPrice` is the price from the business rules. The tool uses those names. `offer_state` is `approved` when `discountedPrice` is below `price`, and `no_offer` otherwise, including an error body, a negative amount, or a feed mismatch. A lower `discountedPrice` stays approved even when it does not undercut `bestPrice`.
 
-`PRICE_BEAT_MODE=affirm_only` suppresses every discount the API returns, including a self-discount, and retrieves no code. There is no mark-as-used call. Repeat coupon calls are sent to the coupon service again. Whether that service returns the same assignment is not confirmed, so this server does not add its own retry or idempotency cache.
+Documented coupon request, which the widget uses for the required discount amount: `GET /b2b/coupon?d=DISCOUNT&client=CLIENT_SHORTCODE&c=CUSTOMER_ID`. The page heading also names the endpoint `/coupon`. This server calls the path in the fetch example, `/b2b/coupon`.
 
-Co-funding is out of scope here. Contributions are calculated later from confirmed redemptions at the agreed percentage. Issuing or submitting a code does not settle a contribution.
+Documented success response:
 
-Demo mode (`ATS_MCP_DEMO=1`) registers `check_price_beat` with three simulated products and does not call the network. The amounts below are synthetic. The coupon tool stays off, and demo mode does not return a code.
+```json
+{"code": 0, "payload": "COUPON_CODE", "type": 1}
+```
 
-| URL | Backend SKU | Simulated result |
-| --- | --- | --- |
-| `https://demo.example/products/beat-sku` | `DEMO-BEAT` | Approved. List 119.00, competitor 112.00, offer 111.90 AUD. |
-| `https://demo.example/products/capped-sku` | `DEMO-CAPPED` | Approved cap that does not beat the competitor. List 100, competitor 80, offer 90 AUD. |
-| `https://demo.example/products/no-offer-sku` | `DEMO-NO-OFFER` | Explicit no-offer. No coupon. |
+`code` is the status. `payload` is the preloaded coupon string. PA stores those coupons, from the retailer's coupon API or a bulk upload, and returns one for the widget to place in the site's coupon field. `issue_price_beat_coupon` does the same retrieval and does not invent a code. It is off unless `PRICE_BEAT_ENABLE_COUPONS` is set. The result is submitted, not applied: the retailer checkout validates the code, applies the discount and records the redemption. On an agent-assisted checkout that is ACP `discounts.codes` for ChatGPT or UCP `discounts.codes` for Google. The same code can go through the retailer's own site or app. MCP is one route; other APIs can carry the same decision.
+
+The published samples include no auth header. Search calls are different: they use `Authorization: Bearer` from `POST /connect/token` with `grant_type=client_credentials`, and `POST /v1.4/search` with `website_id`, `q`, `client`, `start` and `size`. The search body field `result` is the product list. This server sends `CLIENT_ID` as `website_id` and `CLIENT_SHORTCODE` as `client`.
+
+After a completed purchase, the [purchase event](https://docs.particularaudience.com/events/event-purchases) can include `priceBeatPromotions` and, unless the PA JavaScript tag is on the confirmation page, the retailer calls `GET https://extension.api.similarinc.com/b2b/coupon/mark_as_used?code=CODE&client=CLIENT_ID`. This server does not make that call. It belongs to the purchase confirmation step.
+
+The coupon page describes `d` as the discount to apply, with an example of $10 plus $20 requested as $30, while the only numeric request sample is `d=180`, which equals `1795 - 1615`. This server sends `price - discountedPrice` and does not rescale it. Currency is not in the price-beat sample. The product feed stores a competitor amount discount in the smallest currency unit, and describes a self-discount amount as a currency value. Those statements are not the same, so unit conversion stays out of this server.
+
+Trade Media co-funding is calculated after confirmed redemptions at the agreed percentage and settled retrospectively. This server does not calculate it.
+
+Demo mode (`ATS_MCP_DEMO=1`) registers `check_price_beat` with three synthetic products and does not call the network. The coupon tool stays off, and demo mode does not return a code.
+
+| URL | What the simulated response shows |
+| --- | --- |
+| `https://demo.example/products/beat-sku` | Approved. `price` 119, `bestPrice` 112, `discountedPrice` 111.90. |
+| `https://demo.example/products/capped-sku` | Approved. `price` 100, `bestPrice` 80, `discountedPrice` 90. The offer does not undercut `bestPrice`. |
+| `https://demo.example/products/no-offer-sku` | `no_offer`. No coupon. |
 
 ### Glama
 
