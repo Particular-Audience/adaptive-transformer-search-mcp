@@ -23,7 +23,7 @@ ENV MCP_TRANSPORT=stdio \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
 
-LABEL org.opencontainers.image.source="https://github.com/Particular-Audience/adaptive-transformer-search-MCP" \
+LABEL org.opencontainers.image.source="https://github.com/Particular-Audience/adaptive-transformer-search-mcp" \
       org.opencontainers.image.description="Particular Audience Adaptive Transformer Search MCP server" \
       org.opencontainers.image.licenses="MIT"
 

@@ -27,9 +27,9 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/Particular-Audience/adaptive-transformer-search-MCP"
-Repository = "https://github.com/Particular-Audience/adaptive-transformer-search-MCP"
-Issues = "https://github.com/Particular-Audience/adaptive-transformer-search-MCP/issues"
+Homepage = "https://github.com/Particular-Audience/adaptive-transformer-search-mcp"
+Repository = "https://github.com/Particular-Audience/adaptive-transformer-search-mcp"
+Issues = "https://github.com/Particular-Audience/adaptive-transformer-search-mcp/issues"
 
 [project.scripts]
 particular-audience-ats-mcp = "mcp_search_server:main"

@@ -223,7 +223,7 @@ Configure these once, before the first tag:
 2. After the first GHCR push, open the package `adaptive-transformer-search-mcp`, link it to this repository, and change visibility to public if external `docker pull` should work. New GHCR packages are private.
 3. PyPI → your account → Publishing, add a pending publisher for a new project named `particular-audience-ats-mcp`:
    - Owner: `Particular-Audience`
-   - Repository name: `adaptive-transformer-search-MCP` (this is the GitHub name, including the capital `MCP`)
+   - Repository name: `adaptive-transformer-search-mcp`
    - Workflow name: `release.yml`
    - Environment name: `pypi`
 4. GitHub → Settings → Environments → create `pypi`. Do not add secrets. Optionally limit deployment branches to tags matching `v*`.
